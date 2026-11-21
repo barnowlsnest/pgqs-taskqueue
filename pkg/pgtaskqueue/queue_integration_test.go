@@ -1,0 +1,264 @@
+package pgtaskqueue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
+	"github.com/stretchr/testify/suite"
+)
+
+const (
+	integrationMaxAttempts = 2
+	integrationDequeueWait = 5 * time.Second
+)
+
+// QueueIntegrationSuite wires the Postgres Backend and DeadLetter into
+// taskqueue.Queue and exercises the retry / dead-letter policy end to end.
+// It reuses BackendSuite's container, pool, registry and helpers.
+type QueueIntegrationSuite struct {
+	suite.Suite
+	base *BackendSuite
+}
+
+func TestQueueIntegrationSuite(t *testing.T) {
+	suite.Run(t, new(QueueIntegrationSuite))
+}
+
+func (s *QueueIntegrationSuite) SetupSuite() {
+	s.base = new(BackendSuite)
+	s.base.SetT(s.T())
+	s.base.SetupSuite()
+}
+
+func (s *QueueIntegrationSuite) TearDownSuite() {
+	if s.base != nil {
+		s.base.TearDownSuite()
+	}
+}
+
+func (s *QueueIntegrationSuite) SetupTest() {
+	s.base.SetT(s.T())
+	s.base.SetupTest()
+}
+
+func (s *QueueIntegrationSuite) newDeadLetter() *DeadLetter {
+	s.T().Helper()
+
+	dlq, err := NewDeadLetter(s.base.pool, testSchema,
+		WithQueueName(s.base.queueName), WithRegistry(s.base.registry))
+	s.Require().NoError(err)
+	return dlq
+}
+
+// newQueue wires a fresh Backend and DeadLetter on the test's private queue.
+// The queue is closed when the test finishes.
+func (s *QueueIntegrationSuite) newQueue() (*taskqueue.Queue, *Backend, *DeadLetter) {
+	s.T().Helper()
+
+	backend := s.base.newBackend()
+	dlq := s.newDeadLetter()
+	queue, err := taskqueue.New(s.base.ctx,
+		taskqueue.WithBackend(backend),
+		taskqueue.WithDeadLetter(dlq),
+		taskqueue.WithMaxAttempts(integrationMaxAttempts),
+		taskqueue.WithVisibilityTimeout(time.Minute),
+	)
+	s.Require().NoError(err)
+	s.T().Cleanup(func() { s.NoError(queue.Close(context.Background())) })
+	return queue, backend, dlq
+}
+
+// taskRows counts every row for the queue, leased or not.
+func (s *QueueIntegrationSuite) taskRows() int {
+	s.T().Helper()
+
+	var count int
+	query := fmt.Sprintf(`SELECT count(*) FROM %q.taskqueue_tasks WHERE queue_name = $1`, testSchema)
+	s.Require().NoError(s.base.pool.QueryRow(s.base.ctx, query, s.base.queueName).Scan(&count))
+	return count
+}
+
+func (s *QueueIntegrationSuite) requireLens(backend *Backend, dlq *DeadLetter, wantReady, wantDead int) {
+	s.T().Helper()
+
+	ready, err := backend.Len(s.base.ctx)
+	s.Require().NoError(err)
+	s.Equal(wantReady, ready, "backend ready length")
+
+	dead, err := dlq.Len(s.base.ctx)
+	s.Require().NoError(err)
+	s.Equal(wantDead, dead, "dead-letter length")
+}
+
+func (s *QueueIntegrationSuite) requireDurable(task taskqueue.Task, id uint64, payload string) {
+	s.T().Helper()
+
+	durable, ok := task.(DurableTask)
+	s.Require().True(ok, "task %T is not durable", task)
+	s.Equal(id, durable.ID())
+	s.Equal(testType, durable.Type())
+	s.Equal(payload, string(durable.Payload()))
+}
+
+// failUntilDead nacks the task attempt by attempt until the queue routes it
+// to the dead-letter store.
+func (s *QueueIntegrationSuite) failUntilDead(queue *taskqueue.Queue, id uint64, payload string) {
+	s.T().Helper()
+
+	ctx := s.base.ctx
+	for attempt := 1; attempt <= integrationMaxAttempts; attempt++ {
+		claim, err := queue.Dequeue(ctx, integrationDequeueWait)
+		s.Require().NoError(err)
+		s.requireDurable(claim.Task(), id, payload)
+		s.Require().NoError(claim.Nack(ctx, errors.New("boom")))
+	}
+}
+
+func (s *QueueIntegrationSuite) TestAckPath() {
+	ctx := s.base.ctx
+	queue, backend, dlq := s.newQueue()
+
+	s.Require().NoError(queue.Enqueue(ctx, echoTask(1, 1, 0, "ack-me")))
+	s.requireLens(backend, dlq, 1, 0)
+
+	claim, err := queue.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err)
+	s.requireDurable(claim.Task(), 1, "ack-me")
+	s.Require().NoError(claim.Ack(ctx))
+
+	s.requireLens(backend, dlq, 0, 0)
+	s.Zero(s.taskRows(), "ack must delete the row")
+}
+
+// After the attempt ceiling the task leaves the backend entirely (row
+// deleted, not merely unleased) and lands in the DLQ with its Type/Payload.
+func (s *QueueIntegrationSuite) TestMaxAttemptsGoesToPostgresDLQ() {
+	ctx := s.base.ctx
+	queue, backend, dlq := s.newQueue()
+
+	s.Require().NoError(queue.Enqueue(ctx, echoTask(7, 1, 0, "always-fails")))
+
+	// First nack requeues: task is back in the backend, DLQ still empty.
+	claim, err := queue.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err)
+	s.Require().NoError(claim.Nack(ctx, errors.New("boom")))
+	s.requireLens(backend, dlq, 1, 0)
+
+	// Second nack hits the ceiling.
+	claim, err = queue.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err)
+	s.Require().NoError(claim.Nack(ctx, errors.New("boom")))
+
+	s.requireLens(backend, dlq, 0, 1)
+	s.Zero(s.taskRows(), "dead-lettering must drop the task row from the backend")
+
+	dead, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(dead, 1)
+	s.requireDurable(dead[0].Task, 7, "always-fails")
+	s.EqualError(dead[0].Reason, "boom")
+	s.Equal(0, s.base.leasedRows(testSchema, s.base.queueName))
+
+	_, err = queue.Dequeue(ctx, 0)
+	s.ErrorIs(err, taskqueue.ErrQueueEmpty)
+}
+
+func (s *QueueIntegrationSuite) TestRedrive() {
+	ctx := s.base.ctx
+	queue, backend, dlq := s.newQueue()
+
+	s.Require().NoError(queue.Enqueue(ctx, echoTask(9, 1, 0, "redrive-me")))
+	s.failUntilDead(queue, 9, "redrive-me")
+	s.requireLens(backend, dlq, 0, 1)
+
+	s.Require().NoError(queue.Redrive(ctx, 9))
+	s.requireLens(backend, dlq, 1, 0)
+
+	// The redriven task must still be a DurableTask with its Type/Payload.
+	claim, err := queue.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err)
+	s.requireDurable(claim.Task(), 9, "redrive-me")
+	s.Require().NoError(claim.Ack(ctx))
+	s.requireLens(backend, dlq, 0, 0)
+
+	s.ErrorIs(queue.Redrive(ctx, 9), taskqueue.ErrLeaseNotFound)
+}
+
+func (s *QueueIntegrationSuite) TestSurviveNewBackendInstance() {
+	ctx := s.base.ctx
+
+	first, _, _ := s.newQueue()
+	s.Require().NoError(first.Enqueue(ctx, echoTask(3, 1, 0, "durable")))
+	s.Require().NoError(first.Close(ctx))
+
+	// A brand new Backend/DeadLetter/Queue over the same pool and schema
+	// sees the task enqueued by the discarded one.
+	second, backend, dlq := s.newQueue()
+	s.requireLens(backend, dlq, 1, 0)
+
+	claim, err := second.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err)
+	s.requireDurable(claim.Task(), 3, "durable")
+	s.Require().NoError(claim.Ack(ctx))
+	s.requireLens(backend, dlq, 0, 0)
+}
+
+// Two independent Backends compete for one queue; SKIP LOCKED must hand every
+// task to exactly one of them.
+func (s *QueueIntegrationSuite) TestConcurrentClaimers() {
+	const (
+		tasks    = 40
+		claimers = 2
+	)
+	ctx := s.base.ctx
+
+	producer := s.base.newBackend()
+	for i := uint64(1); i <= tasks; i++ {
+		s.Require().NoError(producer.Enqueue(ctx, echoTask(i, i, 0, fmt.Sprintf("p%d", i))))
+	}
+
+	var (
+		mu      sync.Mutex
+		claimed = make(map[uint64]int, tasks)
+		wg      sync.WaitGroup
+		errs    = make(chan error, claimers)
+	)
+	for range claimers {
+		backend := s.base.newBackend()
+		wg.Go(func() {
+			for {
+				lease, err := backend.Claim(ctx, time.Minute)
+				if errors.Is(err, taskqueue.ErrQueueEmpty) {
+					return
+				}
+				if err != nil {
+					errs <- err
+					return
+				}
+				if err := backend.Ack(ctx, lease.Token()); err != nil {
+					errs <- err
+					return
+				}
+				mu.Lock()
+				claimed[lease.Task().ID()]++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		s.Require().NoError(err)
+	}
+
+	s.Len(claimed, tasks, "every task must be claimed")
+	for id, n := range claimed {
+		s.Equal(1, n, "task %d claimed %d times", id, n)
+	}
+	s.Zero(s.taskRows())
+}

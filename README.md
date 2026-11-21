@@ -19,6 +19,80 @@ if err := database.RollOut(ctx, dbURL, "tenant_tasks"); err != nil {
 Use `database.RollDown(ctx, dbURL, "tenant_tasks")` to roll the migrations
 back. An empty schema is rejected by both functions.
 
+## Usage
+
+```bash
+go get github.com/barnowlsnest/pgqs-taskqueue
+```
+
+Tasks must implement `pgtaskqueue.DurableTask` (a `taskqueue.Task` plus
+`Type()` and `Payload()`), and each task type needs a `Codec` registered so
+claimed and dead-lettered tasks can be rebuilt from their stored bytes.
+
+```go
+const schema = "tenant_tasks"
+
+// 1. Create the schema and tables (idempotent).
+if err := database.RollOut(ctx, dbURL, schema); err != nil {
+	return err
+}
+
+pool, err := pgxpool.New(ctx, dbURL)
+if err != nil {
+	return err
+}
+defer pool.Close()
+
+// 2. Register a codec for every durable task type.
+registry := pgtaskqueue.NewRegistry()
+if err := registry.Register(emailCodec{}); err != nil {
+	return err
+}
+
+// 3. Build the Postgres backend and dead-letter store for the schema.
+opts := []pgtaskqueue.Option{
+	pgtaskqueue.WithQueueName("emails"),
+	pgtaskqueue.WithRegistry(registry),
+}
+backend, err := pgtaskqueue.NewBackend(pool, schema, opts...)
+if err != nil {
+	return err
+}
+deadLetter, err := pgtaskqueue.NewDeadLetter(pool, schema, opts...)
+if err != nil {
+	return err
+}
+
+// 4. Wire them into the queue from go-asynctasklib.
+queue, err := taskqueue.New(ctx,
+	taskqueue.WithBackend(backend),
+	taskqueue.WithDeadLetter(deadLetter),
+	taskqueue.WithMaxAttempts(3),
+)
+if err != nil {
+	return err
+}
+defer queue.Close(ctx)
+
+if err := queue.Enqueue(ctx, &emailTask{ /* ... */ }); err != nil {
+	return err
+}
+
+claim, err := queue.Dequeue(ctx, 5*time.Second)
+if err != nil {
+	return err
+}
+if err := claim.Task().Do(ctx); err != nil {
+	return claim.Nack(ctx, err) // requeues, or dead-letters after 3 attempts
+}
+return claim.Ack(ctx)
+```
+
+Any number of backends, in any number of processes, may share a queue; claims
+use `FOR UPDATE SKIP LOCKED` and time-based leases, so no connection is held
+while a task runs. `queue.Redrive(ctx, id)` moves a dead-lettered task back
+onto the queue.
+
 ## Development
 
 ```bash

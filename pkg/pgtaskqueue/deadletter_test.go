@@ -40,11 +40,11 @@ func (s *DeadLetterSuite) SetupTest() {
 	s.base.SetupTest()
 }
 
-func (s *DeadLetterSuite) newDeadLetter(opts ...Option) *DeadLetter {
+func (s *DeadLetterSuite) newDeadLetter() *DeadLetter {
 	s.T().Helper()
 
-	all := append([]Option{WithQueueName(s.base.queueName), WithRegistry(s.base.registry)}, opts...)
-	dlq, err := NewDeadLetter(s.base.pool, testSchema, all...)
+	dlq, err := NewDeadLetter(s.base.pool, testSchema,
+		WithQueueName(s.base.queueName), WithRegistry(s.base.registry))
 	s.Require().NoError(err)
 	return dlq
 }
