@@ -9,7 +9,8 @@ import (
 
 const defaultQueueName = "default"
 
-// Option configures a Backend.
+// Option configures a Backend or DeadLetter. WithQueueName and WithRegistry
+// apply to both; WithMode only affects Backend and is ignored by DeadLetter.
 type Option func(*config) error
 
 type config struct {
@@ -38,7 +39,7 @@ func WithQueueName(name string) Option {
 }
 
 // WithMode sets the claim ordering discipline. The default is
-// taskqueue.ModePriority.
+// taskqueue.ModePriority. It only affects Backend; DeadLetter ignores it.
 func WithMode(mode taskqueue.Mode) Option {
 	return func(c *config) error {
 		switch mode {
@@ -51,8 +52,8 @@ func WithMode(mode taskqueue.Mode) Option {
 	}
 }
 
-// WithRegistry sets the codec registry used to rebuild claimed tasks. It is
-// required.
+// WithRegistry sets the codec registry used to rebuild claimed or listed
+// tasks. It is required by both Backend and DeadLetter.
 func WithRegistry(registry *Registry) Option {
 	return func(c *config) error {
 		if registry == nil {
