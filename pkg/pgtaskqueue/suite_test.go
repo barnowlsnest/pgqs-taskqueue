@@ -1,0 +1,115 @@
+package pgtaskqueue
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
+	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/suite"
+	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
+
+	"github.com/barnowlsnest/pgqs-taskqueue/pkg/database"
+)
+
+const (
+	testSchema     = "tq_backend_main"
+	testType       = "echo"
+	testVisibility = time.Minute
+)
+
+// BackendSuite owns one shared Postgres container; each test works in its own
+// logical queue inside the shared migrated schema.
+type BackendSuite struct {
+	suite.Suite
+	ctx       context.Context
+	container *tcpostgres.PostgresContainer
+	connStr   string
+	pool      *postgres.DBPool
+	registry  *Registry
+	queueSeq  atomic.Int64
+	queueName string
+}
+
+func TestBackendSuite(t *testing.T) {
+	suite.Run(t, new(BackendSuite))
+}
+
+func (s *BackendSuite) SetupSuite() {
+	s.ctx = context.Background()
+
+	ctr, err := tcpostgres.Run(s.ctx, "postgres:16-alpine",
+		tcpostgres.WithDatabase("taskqueue_backend_test"),
+		tcpostgres.WithUsername("taskqueue"),
+		tcpostgres.WithPassword("taskqueue"),
+		tcpostgres.BasicWaitStrategies(),
+	)
+	s.Require().NoError(err)
+	s.container = ctr
+
+	connStr, err := ctr.ConnectionString(s.ctx, "sslmode=disable")
+	s.Require().NoError(err)
+	s.connStr = connStr
+
+	s.Require().NoError(database.RollOut(s.ctx, connStr, testSchema))
+
+	pool, err := pgxpool.New(s.ctx, connStr)
+	s.Require().NoError(err)
+	s.pool = pool
+	s.Require().NoError(pool.Ping(s.ctx))
+
+	s.registry = NewRegistry()
+	s.Require().NoError(s.registry.Register(bytesCodec{typeName: testType}))
+}
+
+func (s *BackendSuite) TearDownSuite() {
+	if s.pool != nil {
+		s.pool.Close()
+	}
+	if s.container != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		s.Require().NoError(s.container.Terminate(shutdownCtx))
+	}
+}
+
+func (s *BackendSuite) SetupTest() {
+	s.queueName = fmt.Sprintf("q_%d", s.queueSeq.Add(1))
+}
+
+// newBackend builds a backend on the test's private queue in the main schema.
+func (s *BackendSuite) newBackend(opts ...Option) *Backend {
+	s.T().Helper()
+
+	all := append([]Option{WithQueueName(s.queueName), WithRegistry(s.registry)}, opts...)
+	backend, err := NewBackend(s.pool, testSchema, all...)
+	s.Require().NoError(err)
+	return backend
+}
+
+func echoTask(id, seq uint64, priority taskqueue.Priority, payload string) *BytesTask {
+	return &BytesTask{
+		id:       id,
+		seq:      seq,
+		priority: priority,
+		typeName: testType,
+		payload:  []byte(payload),
+	}
+}
+
+// leasedRows counts rows holding a lease token for queue in schema.
+func (s *BackendSuite) leasedRows(schema, queue string) int {
+	s.T().Helper()
+
+	var count int
+	query := fmt.Sprintf(
+		`SELECT count(*) FROM %q.taskqueue_tasks WHERE queue_name = $1 AND lease_token IS NOT NULL`,
+		schema,
+	)
+	s.Require().NoError(s.pool.QueryRow(s.ctx, query, queue).Scan(&count))
+	return count
+}

@@ -1,0 +1,364 @@
+package pgtaskqueue
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/barnowlsnest/pgqs-taskqueue/pkg/database"
+)
+
+var _ taskqueue.Backend = (*Backend)(nil)
+
+func (s *BackendSuite) claimIDs(backend *Backend, count int) []uint64 {
+	s.T().Helper()
+
+	ids := make([]uint64, 0, count)
+	for range count {
+		lease, err := backend.Claim(s.ctx, testVisibility)
+		s.Require().NoError(err)
+		ids = append(ids, lease.Task().ID())
+	}
+	return ids
+}
+
+func (s *BackendSuite) TestEnqueueClaimAck() {
+	backend := s.newBackend()
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(7, 3, taskqueue.PriorityHigh, "hello")))
+
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Equal(1, n)
+
+	before := time.Now()
+	lease, err := backend.Claim(s.ctx, testVisibility)
+	s.Require().NoError(err)
+	s.NotEmpty(lease.Token())
+	s.Equal(1, lease.Attempt())
+	s.WithinDuration(before.Add(testVisibility), lease.Deadline(), 10*time.Second)
+
+	task, ok := lease.Task().(DurableTask)
+	s.Require().True(ok, "claimed task must stay durable so DLQ/Redrive can re-enqueue it")
+	s.Equal(uint64(7), task.ID())
+	s.Equal(uint64(3), task.Seq())
+	s.Equal(taskqueue.PriorityHigh, task.Priority())
+	s.Equal(testType, task.Type())
+	s.Equal([]byte("hello"), task.Payload())
+
+	n, err = backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Zero(n, "leased task is no longer ready")
+
+	s.Require().NoError(backend.Ack(s.ctx, lease.Token()))
+	s.ErrorIs(backend.Ack(s.ctx, lease.Token()), taskqueue.ErrLeaseNotFound)
+
+	_, err = backend.Claim(s.ctx, testVisibility)
+	s.ErrorIs(err, taskqueue.ErrQueueEmpty)
+}
+
+func (s *BackendSuite) TestClaimOrderingPriorityAndFIFO() {
+	cases := []struct {
+		name    string
+		mode    taskqueue.Mode
+		enqueue []*BytesTask
+		want    []uint64
+	}{
+		{
+			name: "priority high first then fifo within equal priority",
+			mode: taskqueue.ModePriority,
+			enqueue: []*BytesTask{
+				echoTask(1, 1, taskqueue.PriorityLow, ""),
+				echoTask(2, 2, taskqueue.PriorityHigh, ""),
+				echoTask(3, 3, taskqueue.PriorityHigh, ""),
+				echoTask(4, 4, taskqueue.PrioritySuper, ""),
+			},
+			want: []uint64{4, 2, 3, 1},
+		},
+		{
+			name: "fifo ignores priority and orders by seq",
+			mode: taskqueue.ModeFIFO,
+			enqueue: []*BytesTask{
+				echoTask(1, 1, taskqueue.PrioritySuper, ""),
+				echoTask(2, 2, taskqueue.PriorityLow, ""),
+				echoTask(3, 3, taskqueue.PriorityHigh, ""),
+			},
+			want: []uint64{1, 2, 3},
+		},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.SetupTest() // fresh queue per case
+			backend := s.newBackend(WithMode(tc.mode))
+			for _, task := range tc.enqueue {
+				s.Require().NoError(backend.Enqueue(s.ctx, task))
+			}
+			s.Equal(tc.want, s.claimIDs(backend, len(tc.want)))
+		})
+	}
+}
+
+func (s *BackendSuite) TestNackRequeuePreservesAttempt() {
+	backend := s.newBackend()
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "x")))
+
+	first, err := backend.Claim(s.ctx, testVisibility)
+	s.Require().NoError(err)
+	s.Equal(1, first.Attempt())
+
+	s.Require().NoError(backend.Nack(s.ctx, first.Token(), true))
+	s.ErrorIs(backend.Nack(s.ctx, first.Token(), true), taskqueue.ErrLeaseNotFound)
+
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Equal(1, n)
+
+	second, err := backend.Claim(s.ctx, testVisibility)
+	s.Require().NoError(err)
+	s.Equal(2, second.Attempt())
+	s.NotEqual(first.Token(), second.Token())
+	s.Equal([]byte("x"), second.Task().(DurableTask).Payload())
+}
+
+func (s *BackendSuite) TestNackDropRemovesTask() {
+	backend := s.newBackend()
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")))
+
+	lease, err := backend.Claim(s.ctx, testVisibility)
+	s.Require().NoError(err)
+	s.Require().NoError(backend.Nack(s.ctx, lease.Token(), false))
+
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Zero(n)
+	_, err = backend.Claim(s.ctx, testVisibility)
+	s.ErrorIs(err, taskqueue.ErrQueueEmpty)
+	s.ErrorIs(backend.Ack(s.ctx, lease.Token()), taskqueue.ErrLeaseNotFound)
+}
+
+func (s *BackendSuite) TestReapExpiredDoesNotMutateThenNackRequeues() {
+	backend := s.newBackend()
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "late")))
+
+	lease, err := backend.Claim(s.ctx, 50*time.Millisecond)
+	s.Require().NoError(err)
+
+	// Not expired yet from the DB clock's point of view is racy by design, so
+	// only assert after the visibility window has certainly elapsed.
+	s.Eventually(func() bool {
+		expired, reapErr := backend.ReapExpired(s.ctx, time.Now())
+		return reapErr == nil && len(expired) == 1
+	}, 5*time.Second, 25*time.Millisecond)
+
+	for range 2 {
+		expired, err := backend.ReapExpired(s.ctx, time.Now())
+		s.Require().NoError(err)
+		s.Require().Len(expired, 1, "reaping must not mutate the lease")
+		s.Equal(lease.Token(), expired[0].Token())
+		s.Equal(1, expired[0].Attempt())
+		s.Equal(uint64(1), expired[0].Task().ID())
+		s.Equal([]byte("late"), expired[0].Task().(DurableTask).Payload())
+	}
+
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Zero(n, "expired but unreleased lease is not ready")
+
+	s.Require().NoError(backend.Nack(s.ctx, lease.Token(), true))
+
+	expired, err := backend.ReapExpired(s.ctx, time.Now())
+	s.Require().NoError(err)
+	s.Empty(expired)
+
+	n, err = backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Equal(1, n)
+
+	again, err := backend.Claim(s.ctx, testVisibility)
+	s.Require().NoError(err)
+	s.Equal(2, again.Attempt())
+}
+
+func (s *BackendSuite) TestReapExpiredIgnoresLiveLeases() {
+	backend := s.newBackend()
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")))
+	_, err := backend.Claim(s.ctx, testVisibility)
+	s.Require().NoError(err)
+
+	expired, err := backend.ReapExpired(s.ctx, time.Now())
+	s.Require().NoError(err)
+	s.Empty(expired)
+}
+
+func (s *BackendSuite) TestClaimEmpty() {
+	backend := s.newBackend()
+
+	_, err := backend.Claim(s.ctx, testVisibility)
+	s.ErrorIs(err, taskqueue.ErrQueueEmpty)
+}
+
+func (s *BackendSuite) TestDuplicateID() {
+	backend := s.newBackend()
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "a")))
+
+	err := backend.Enqueue(s.ctx, echoTask(1, 2, taskqueue.PriorityNormal, "b"))
+
+	s.Require().Error(err)
+	s.Contains(err.Error(), "duplicate")
+	var pgErr *pgconn.PgError
+	s.Require().True(errors.As(err, &pgErr), "unique violation must stay in the error chain")
+	s.Equal("23505", pgErr.Code)
+
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Equal(1, n)
+}
+
+func (s *BackendSuite) TestUnknownTypeLeavesRowLeased() {
+	onlyEcho := NewRegistry()
+	s.Require().NoError(onlyEcho.Register(bytesCodec{typeName: testType}))
+	backend, err := NewBackend(s.pool, testSchema, WithQueueName(s.queueName), WithRegistry(onlyEcho))
+	s.Require().NoError(err)
+
+	ghost := &BytesTask{id: 1, seq: 1, priority: taskqueue.PriorityNormal, typeName: "ghost"}
+	s.Require().NoError(backend.Enqueue(s.ctx, ghost))
+
+	lease, err := backend.Claim(s.ctx, testVisibility)
+
+	s.Nil(lease)
+	s.ErrorIs(err, ErrUnknownType)
+	s.Equal(1, s.leasedRows(testSchema, s.queueName), "row must remain leased, not dropped or released")
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Zero(n)
+}
+
+func (s *BackendSuite) TestEmptySchemaRejected() {
+	_, err := NewBackend(s.pool, "", WithRegistry(s.registry))
+
+	s.ErrorIs(err, ErrEmptySchema)
+}
+
+func (s *BackendSuite) TestNewBackendRequiresRegistry() {
+	_, err := NewBackend(s.pool, testSchema)
+	s.Require().Error(err)
+
+	_, err = NewBackend(s.pool, testSchema, WithRegistry(nil))
+	s.Require().Error(err)
+
+	_, err = NewBackend(nil, testSchema, WithRegistry(s.registry))
+	s.Require().Error(err)
+
+	_, err = NewBackend(s.pool, testSchema, WithRegistry(s.registry), WithQueueName(""))
+	s.Require().Error(err)
+}
+
+func (s *BackendSuite) TestEnqueueRejectsNilAndNonDurable() {
+	backend := s.newBackend()
+
+	s.ErrorIs(backend.Enqueue(s.ctx, nil), taskqueue.ErrTaskNil)
+	s.ErrorIs(backend.Enqueue(s.ctx, plainTask{}), ErrNotDurable)
+
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Zero(n)
+}
+
+func (s *BackendSuite) TestCanceledContext() {
+	backend := s.newBackend()
+	ctx, cancel := context.WithCancel(s.ctx)
+	cancel()
+
+	s.ErrorIs(backend.Enqueue(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")), context.Canceled)
+	_, err := backend.Claim(ctx, testVisibility)
+	s.ErrorIs(err, context.Canceled)
+}
+
+func (s *BackendSuite) TestSchemaIsolation() {
+	const otherSchema = "tq_backend_other"
+	s.Require().NoError(database.RollOut(s.ctx, s.connStr, otherSchema))
+
+	a := s.newBackend()
+	b, err := NewBackend(s.pool, otherSchema, WithQueueName(s.queueName), WithRegistry(s.registry))
+	s.Require().NoError(err)
+
+	s.Require().NoError(a.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "tenant-a")))
+
+	_, err = b.Claim(s.ctx, testVisibility)
+	s.ErrorIs(err, taskqueue.ErrQueueEmpty)
+	n, err := b.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Zero(n)
+
+	lease, err := a.Claim(s.ctx, testVisibility)
+	s.Require().NoError(err)
+	s.Equal([]byte("tenant-a"), lease.Task().(DurableTask).Payload())
+}
+
+func (s *BackendSuite) TestQueuesAreScopedByName() {
+	one := s.newBackend()
+	otherName := s.queueName + "_other"
+	two, err := NewBackend(s.pool, testSchema, WithQueueName(otherName), WithRegistry(s.registry))
+	s.Require().NoError(err)
+
+	s.Require().NoError(one.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")))
+	s.Require().NoError(two.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")), "same id in another queue is fine")
+
+	s.Equal([]uint64{1}, s.claimIDs(one, 1))
+	_, err = one.Claim(s.ctx, testVisibility)
+	s.ErrorIs(err, taskqueue.ErrQueueEmpty)
+}
+
+// plainTask is a taskqueue.Task that cannot be persisted.
+type plainTask struct{}
+
+func (plainTask) Do(context.Context) error     { return nil }
+func (plainTask) ID() uint64                   { return 1 }
+func (plainTask) Seq() uint64                  { return 1 }
+func (plainTask) Priority() taskqueue.Priority { return taskqueue.PriorityNormal }
+
+func (s *BackendSuite) TestConcurrentClaimersNeverShareATask() {
+	const (
+		tasks    = 60
+		claimers = 8
+	)
+	seed := s.newBackend()
+	for i := uint64(1); i <= tasks; i++ {
+		s.Require().NoError(seed.Enqueue(s.ctx, echoTask(i, i, taskqueue.PriorityNormal, "")))
+	}
+
+	var (
+		mu      sync.Mutex
+		claimed = make(map[uint64]int)
+		wg      sync.WaitGroup
+	)
+	for range claimers {
+		backend := s.newBackend() // independent Backend, as another process would have
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				lease, err := backend.Claim(s.ctx, testVisibility)
+				if errors.Is(err, taskqueue.ErrQueueEmpty) {
+					return
+				}
+				if !s.NoError(err) {
+					return
+				}
+				mu.Lock()
+				claimed[lease.Task().ID()]++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	s.Len(claimed, tasks)
+	for id, times := range claimed {
+		s.Equal(1, times, "task %d claimed more than once", id)
+	}
+}
