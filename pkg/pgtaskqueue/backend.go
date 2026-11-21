@@ -207,6 +207,12 @@ func (b *Backend) release(ctx context.Context, sql, token, op string) error {
 // ReapExpired returns leases whose deadline has passed according to the
 // database clock, without modifying them. The now argument is ignored on
 // purpose: comparing against the DB clock keeps all nodes consistent.
+//
+// A row whose task cannot be decoded (unregistered type or codec failure) does
+// not fail the call. It is returned as a lease whose task is a raw DurableTask
+// envelope preserving the stored id, seq, priority, type and payload, and whose
+// Do returns an error wrapping ErrUnknownType. This lets the queue requeue or
+// dead-letter it like any other expired lease without blocking the rest.
 func (b *Backend) ReapExpired(ctx context.Context, _ time.Time) ([]taskqueue.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -230,9 +236,16 @@ func (b *Backend) ReapExpired(ctx context.Context, _ time.Time) ([]taskqueue.Lea
 		if err := rows.Scan(&id, &seq, &priority, &typeName, &payload, &attempt, &token, &deadline); err != nil {
 			return nil, fmt.Errorf("pgtaskqueue: reap: %w", err)
 		}
-		task, err := b.hydrate(typeName, id, seq, priority, payload)
-		if err != nil {
-			return nil, fmt.Errorf("pgtaskqueue: reap: task %d: %w", id, err)
+		var task taskqueue.Task
+		hydrated, hydrateErr := b.hydrate(typeName, id, seq, priority, payload)
+		if hydrateErr != nil {
+			// Never abort the pass: upstream discards the whole sweep on error,
+			// which would strand every other expired lease. Hand back the raw
+			// stored form so the queue's retry / dead-letter policy still applies.
+			task = newEnvelope(toUint64(id), toUint64(seq), taskqueue.Priority(toUint64(priority)),
+				typeName, payload, hydrateErr)
+		} else {
+			task = hydrated
 		}
 		expired = append(expired, &lease{token: token, task: task, attempt: attempt, deadline: deadline})
 	}

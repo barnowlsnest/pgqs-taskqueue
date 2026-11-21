@@ -237,6 +237,59 @@ func (s *BackendSuite) TestUnknownTypeLeavesRowLeased() {
 	s.Zero(n)
 }
 
+// An undecodable expired row must not poison the whole reap: it comes back as
+// a raw envelope next to the decodable expired leases.
+func (s *BackendSuite) TestReapExpiredReturnsEnvelopeForUnknownType() {
+	onlyEcho := NewRegistry()
+	s.Require().NoError(onlyEcho.Register(bytesCodec{typeName: testType}))
+	backend, err := NewBackend(s.pool, testSchema, WithQueueName(s.queueName), WithRegistry(onlyEcho))
+	s.Require().NoError(err)
+
+	ghost := &BytesTask{
+		id: 1, seq: 1, priority: taskqueue.PriorityHigh, typeName: "ghost", payload: []byte("raw-bytes"),
+	}
+	s.Require().NoError(backend.Enqueue(s.ctx, ghost))
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(2, 2, taskqueue.PriorityNormal, "known")))
+
+	_, err = backend.Claim(s.ctx, 50*time.Millisecond)
+	s.Require().ErrorIs(err, ErrUnknownType) // ghost is claimed first (higher priority) and stays leased
+	known, err := backend.Claim(s.ctx, 50*time.Millisecond)
+	s.Require().NoError(err)
+
+	var expired []taskqueue.Lease
+	s.Require().Eventually(func() bool {
+		var reapErr error
+		expired, reapErr = backend.ReapExpired(s.ctx, time.Now())
+		return reapErr == nil && len(expired) == 2
+	}, 5*time.Second, 25*time.Millisecond, "an undecodable row must not abort the reap")
+
+	byID := map[uint64]taskqueue.Lease{}
+	for _, l := range expired {
+		byID[l.Task().ID()] = l
+	}
+	s.Require().Contains(byID, uint64(1))
+	s.Require().Contains(byID, uint64(2))
+
+	okLease := byID[2]
+	s.Equal(known.Token(), okLease.Token())
+	s.NoError(okLease.Task().Do(s.ctx), "known type hydrates through its codec")
+	s.Equal(testType, okLease.Task().(DurableTask).Type())
+	s.Equal([]byte("known"), okLease.Task().(DurableTask).Payload())
+
+	rawLease := byID[1]
+	s.Equal(1, rawLease.Attempt())
+	raw, ok := rawLease.Task().(DurableTask)
+	s.Require().True(ok, "envelope must be a DurableTask so the DLQ can store it")
+	s.Equal(uint64(1), raw.ID())
+	s.Equal(uint64(1), raw.Seq())
+	s.Equal(taskqueue.PriorityHigh, raw.Priority())
+	s.Equal("ghost", raw.Type())
+	s.Equal([]byte("raw-bytes"), raw.Payload())
+	s.ErrorIs(raw.Do(s.ctx), ErrUnknownType)
+
+	s.Equal(2, s.leasedRows(testSchema, s.queueName), "reaping must not mutate rows")
+}
+
 func (s *BackendSuite) TestEmptySchemaRejected() {
 	_, err := NewBackend(s.pool, "", WithRegistry(s.registry))
 

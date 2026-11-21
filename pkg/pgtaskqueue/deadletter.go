@@ -122,8 +122,11 @@ func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error)
 }
 
 // List returns up to limit dead tasks, oldest first (limit <= 0 returns all),
-// rebuilt through the registry. The first row that cannot be decoded aborts
-// the listing with an error; the row is left in place.
+// rebuilt through the registry. A row that cannot be decoded (unregistered type
+// or codec failure) does not fail the listing: it is returned as a raw
+// DurableTask envelope with the stored id, seq, priority, type and payload, whose
+// Do returns an error wrapping ErrUnknownType. Redrive can therefore still
+// re-enqueue the original bytes.
 func (d *DeadLetter) List(ctx context.Context, limit int) ([]taskqueue.DeadTask, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -151,11 +154,16 @@ func (d *DeadLetter) List(ctx context.Context, limit int) ([]taskqueue.DeadTask,
 		if err := rows.Scan(&id, &seq, &priority, &typeName, &payload, &reason, &attempts, &deadAt); err != nil {
 			return nil, fmt.Errorf("pgtaskqueue: dead-letter list: %w", err)
 		}
-		task, err := d.registry.Unmarshal(
+		var task taskqueue.Task
+		decoded, decodeErr := d.registry.Unmarshal(
 			typeName, toUint64(id), toUint64(seq), taskqueue.Priority(toUint64(priority)), payload,
 		)
-		if err != nil {
-			return nil, fmt.Errorf("pgtaskqueue: dead-letter list: task %d: %w", id, err)
+		if decodeErr != nil {
+			// Keep listing (and Redrive) usable: expose the raw stored bytes.
+			task = newEnvelope(toUint64(id), toUint64(seq), taskqueue.Priority(toUint64(priority)),
+				typeName, payload, decodeErr)
+		} else {
+			task = decoded
 		}
 		listed = append(listed, taskqueue.DeadTask{
 			Task:     task,

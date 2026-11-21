@@ -150,11 +150,16 @@ func (s *DeadLetterSuite) TestAddNilReason() {
 	s.Require().Len(listed, 1)
 }
 
-func (s *DeadLetterSuite) TestListUnknownType() {
+// Supersedes the earlier "error on first undecodable row" pin: one poison row
+// must not block listing (and therefore Redrive) for the whole queue.
+func (s *DeadLetterSuite) TestListUnknownTypeReturnsEnvelope() {
 	ctx := s.base.ctx
 	full := s.newDeadLetter()
-	ghost := &BytesTask{id: 1, seq: 1, priority: taskqueue.PriorityNormal, typeName: "ghost"}
+	ghost := &BytesTask{
+		id: 1, seq: 4, priority: taskqueue.PriorityHigh, typeName: "ghost", payload: []byte("raw-bytes"),
+	}
 	s.Require().NoError(full.Add(ctx, ghost, errors.New("boom")))
+	s.Require().NoError(full.Add(ctx, echoTask(2, 5, taskqueue.PriorityNormal, "known"), errors.New("bang")))
 
 	onlyEcho := NewRegistry()
 	s.Require().NoError(onlyEcho.Register(bytesCodec{typeName: testType}))
@@ -163,11 +168,25 @@ func (s *DeadLetterSuite) TestListUnknownType() {
 
 	listed, err := narrow.List(ctx, 0)
 
-	s.Nil(listed)
-	s.ErrorIs(err, ErrUnknownType)
+	s.Require().NoError(err)
+	s.Require().Len(listed, 2)
+	byID := map[uint64]taskqueue.DeadTask{}
+	for _, d := range listed {
+		byID[d.Task.ID()] = d
+	}
+	raw, ok := byID[1].Task.(DurableTask)
+	s.Require().True(ok, "envelope must be a DurableTask so Redrive can re-enqueue it")
+	s.Equal(uint64(4), raw.Seq())
+	s.Equal(taskqueue.PriorityHigh, raw.Priority())
+	s.Equal("ghost", raw.Type())
+	s.Equal([]byte("raw-bytes"), raw.Payload())
+	s.ErrorIs(raw.Do(ctx), ErrUnknownType)
+	s.EqualError(byID[1].Reason, "boom")
+	s.Equal([]byte("known"), byID[2].Task.(DurableTask).Payload())
+
 	n, err := narrow.Len(ctx)
 	s.Require().NoError(err)
-	s.Equal(1, n, "undecodable row must not be deleted")
+	s.Equal(2, n, "listing must not delete rows")
 }
 
 func (s *DeadLetterSuite) TestQueueIsolation() {

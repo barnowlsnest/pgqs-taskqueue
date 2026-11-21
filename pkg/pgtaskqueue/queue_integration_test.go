@@ -189,6 +189,59 @@ func (s *QueueIntegrationSuite) TestRedrive() {
 	s.ErrorIs(queue.Redrive(ctx, 9), taskqueue.ErrLeaseNotFound)
 }
 
+// An unknown-type row claimed by a process lacking its codec stays leased. The
+// reaper must route it (and a crashed worker's ordinary lease) through the
+// normal policy: with MaxAttempts=1 both reach the DLQ, the poison row with its
+// original type and payload bytes.
+func (s *QueueIntegrationSuite) TestReaperRoutesUnknownTypeWithoutBlockingOthers() {
+	ctx := s.base.ctx
+	onlyEcho := NewRegistry()
+	s.Require().NoError(onlyEcho.Register(bytesCodec{typeName: testType}))
+	opts := []Option{WithQueueName(s.base.queueName), WithRegistry(onlyEcho)}
+	backend, err := NewBackend(s.base.pool, testSchema, opts...)
+	s.Require().NoError(err)
+	dlq, err := NewDeadLetter(s.base.pool, testSchema, opts...)
+	s.Require().NoError(err)
+
+	ghost := &BytesTask{
+		id: 1, seq: 1, priority: taskqueue.PriorityHigh, typeName: "ghost", payload: []byte("raw-bytes"),
+	}
+	s.Require().NoError(backend.Enqueue(ctx, ghost))
+	s.Require().NoError(backend.Enqueue(ctx, echoTask(2, 2, taskqueue.PriorityNormal, "crashed-worker")))
+
+	_, err = backend.Claim(ctx, 100*time.Millisecond)
+	s.Require().ErrorIs(err, ErrUnknownType)
+	_, err = backend.Claim(ctx, 100*time.Millisecond) // "worker crashes" holding this lease
+	s.Require().NoError(err)
+
+	queue, err := taskqueue.New(ctx,
+		taskqueue.WithBackend(backend),
+		taskqueue.WithDeadLetter(dlq),
+		taskqueue.WithMaxAttempts(1),
+		taskqueue.WithVisibilityTimeout(time.Minute),
+		taskqueue.WithReapInterval(50*time.Millisecond),
+	)
+	s.Require().NoError(err)
+	s.T().Cleanup(func() { s.NoError(queue.Close(context.Background())) })
+
+	s.Require().Eventually(func() bool {
+		n, lenErr := dlq.Len(ctx)
+		return lenErr == nil && n == 2
+	}, 10*time.Second, 50*time.Millisecond, "reaper must dead-letter both expired leases")
+
+	s.Zero(s.taskRows(), "dead-lettered rows leave the hot table")
+	dead, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(dead, 2)
+	byID := map[uint64]DurableTask{}
+	for _, d := range dead {
+		byID[d.Task.ID()] = d.Task.(DurableTask)
+	}
+	s.Equal("ghost", byID[1].Type())
+	s.Equal([]byte("raw-bytes"), byID[1].Payload())
+	s.Equal(testType, byID[2].Type())
+}
+
 func (s *QueueIntegrationSuite) TestSurviveNewBackendInstance() {
 	ctx := s.base.ctx
 
