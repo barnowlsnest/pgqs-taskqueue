@@ -8,10 +8,17 @@ import (
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
 	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
-	"github.com/jackc/pgx/v5"
+	"github.com/doug-martin/goqu/v9"
+	"github.com/doug-martin/goqu/v9/exp"
 )
 
-const deadLettersTable = "dead_letters"
+const (
+	deadLettersTable = "dead_letters"
+
+	colReason   = "reason"
+	colAttempts = "attempts"
+	colDeadAt   = "dead_at"
+)
 
 // DeadLetter is a PostgreSQL implementation of taskqueue.DeadLetter storing
 // rows in schema.dead_letters, scoped by queue name. Reasons are
@@ -21,11 +28,8 @@ type DeadLetter struct {
 	pool     *postgres.DBPool
 	queue    string
 	registry *Registry
-
-	addSQL    string
-	listSQL   string
-	removeSQL string
-	lenSQL    string
+	table    exp.IdentifierExpression
+	tasks    exp.IdentifierExpression
 }
 
 var _ taskqueue.DeadLetter = (*DeadLetter)(nil)
@@ -52,41 +56,25 @@ func NewDeadLetter(pool *postgres.DBPool, schema string, opts ...Option) (*DeadL
 		return nil, errors.New("pgtaskqueue: registry is required (use WithRegistry)")
 	}
 
-	table := pgx.Identifier{schema, deadLettersTable}.Sanitize()
-	tasks := pgx.Identifier{schema, tasksTable}.Sanitize()
-
 	return &DeadLetter{
 		pool:     pool,
 		queue:    cfg.queueName,
 		registry: cfg.registry,
-
-		// attempts is read from the task row, which still exists because
-		// taskqueue.Queue adds to the DLQ before dropping it from the backend.
-		addSQL: `INSERT INTO ` + table + ` (queue_name, id, seq, priority, type, payload, reason, attempts)
-			VALUES ($1, $2, $3, $4, $5, $6, $7,
-				COALESCE((SELECT attempt FROM ` + tasks + ` WHERE queue_name = $1 AND id = $2), 0))
-			ON CONFLICT (queue_name, id) DO UPDATE SET
-				seq = EXCLUDED.seq,
-				priority = EXCLUDED.priority,
-				type = EXCLUDED.type,
-				payload = EXCLUDED.payload,
-				reason = EXCLUDED.reason,
-				attempts = EXCLUDED.attempts,
-				dead_at = now()`,
-		listSQL: `SELECT id, seq, priority, type, payload, reason, attempts, dead_at
-			FROM ` + table + `
-			WHERE queue_name = $1
-			ORDER BY dead_at, id
-			LIMIT $2`,
-		removeSQL: `DELETE FROM ` + table + ` WHERE queue_name = $1 AND id = $2`,
-		lenSQL:    `SELECT count(*) FROM ` + table + ` WHERE queue_name = $1`,
+		table:    goqu.S(schema).Table(deadLettersTable),
+		tasks:    goqu.S(schema).Table(tasksTable),
 	}, nil
+}
+
+// inQueue scopes a statement to this dead-letter store's queue.
+func (d *DeadLetter) inQueue() exp.BooleanExpression {
+	return goqu.C(colQueueName).Eq(d.queue)
 }
 
 // Add stores task with the failure reason, overwriting any existing entry for
 // the same id in the queue. The task must implement DurableTask. A nil reason
 // is stored as the empty string. Attempts is copied from the task's row in the
-// backend table; it is 0 when no such row exists (e.g. Add called directly).
+// backend table. When no such row exists (it was already acked or
+// dead-lettered by another settler) Add writes nothing and returns nil.
 // Ids, seqs and priorities above math.MaxInt64 are rejected by pgx (bigint storage).
 func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error) error {
 	if err := ctx.Err(); err != nil {
@@ -109,8 +97,43 @@ func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error)
 		text = reason.Error()
 	}
 
-	_, err := d.pool.Exec(ctx, d.addSQL, d.queue, durable.ID(), durable.Seq(), durable.Priority(), durable.Type(), payload, text)
+	// Inserting only while the task row exists makes the row the arbiter
+	// between concurrent settlers: taskqueue.Queue adds to the DLQ before
+	// dropping the row, so a second reaper or a reaper racing a worker's Ack
+	// finds no row and writes nothing instead of a bogus entry. The selected
+	// parameters are cast because INSERT ... SELECT cannot infer their types.
+	row := goqu.T("t")
+	fromTask := postgres.SQL().From(d.tasks.As("t")).
+		Select(
+			goqu.V(d.queue),
+			goqu.Cast(goqu.V(durable.ID()), "bigint"),
+			goqu.Cast(goqu.V(durable.Seq()), "bigint"),
+			goqu.Cast(goqu.V(durable.Priority()), "bigint"),
+			goqu.Cast(goqu.V(durable.Type()), "text"),
+			goqu.Cast(goqu.V(payload), "bytea"),
+			goqu.Cast(goqu.V(text), "text"),
+			row.Col(colAttempt),
+		).
+		Where(row.Col(colQueueName).Eq(d.queue), row.Col(colID).Eq(durable.ID()))
+	excluded := goqu.T("excluded")
+	sql, args, err := build("dead-letter add", postgres.SQL().Insert(d.table).
+		Cols(colQueueName, colID, colSeq, colPriority, colType, colPayload, colReason, colAttempts).
+		FromQuery(fromTask).
+		OnConflict(goqu.DoUpdate(colQueueName+", "+colID, goqu.Record{
+			colSeq:      excluded.Col(colSeq),
+			colPriority: excluded.Col(colPriority),
+			colType:     excluded.Col(colType),
+			colPayload:  excluded.Col(colPayload),
+			colReason:   excluded.Col(colReason),
+			colAttempts: excluded.Col(colAttempts),
+			colDeadAt:   goqu.L("now()"),
+		})).
+		Prepared(true))
 	if err != nil {
+		return err
+	}
+
+	if _, err := d.pool.Exec(ctx, sql, args...); err != nil {
 		return fmt.Errorf("pgtaskqueue: dead-letter add: %w", err)
 	}
 	return nil
@@ -127,11 +150,19 @@ func (d *DeadLetter) List(ctx context.Context, limit int) ([]taskqueue.DeadTask,
 		return nil, err
 	}
 
-	var rowLimit *int // nil binds as NULL, which LIMIT treats as no limit
+	query := postgres.SQL().From(d.table).
+		Select(colID, colSeq, colPriority, colType, colPayload, colReason, colAttempts, colDeadAt).
+		Where(d.inQueue()).
+		Order(goqu.C(colDeadAt).Asc(), goqu.C(colID).Asc())
 	if limit > 0 {
-		rowLimit = &limit
+		query = query.Limit(uint(limit))
 	}
-	rows, err := d.pool.Query(ctx, d.listSQL, d.queue, rowLimit)
+	sql, args, err := build("dead-letter list", query.Prepared(true))
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := d.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("pgtaskqueue: dead-letter list: %w", err)
 	}
@@ -171,7 +202,14 @@ func (d *DeadLetter) Remove(ctx context.Context, id uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := d.pool.Exec(ctx, d.removeSQL, d.queue, id); err != nil {
+	sql, args, err := build("dead-letter remove", postgres.SQL().Delete(d.table).
+		Where(d.inQueue(), goqu.C(colID).Eq(id)).
+		Prepared(true))
+	if err != nil {
+		return err
+	}
+
+	if _, err := d.pool.Exec(ctx, sql, args...); err != nil {
 		return fmt.Errorf("pgtaskqueue: dead-letter remove: %w", err)
 	}
 	return nil
@@ -183,8 +221,16 @@ func (d *DeadLetter) Len(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
+	sql, args, err := build("dead-letter len", postgres.SQL().From(d.table).
+		Select(goqu.COUNT(goqu.Star())).
+		Where(d.inQueue()).
+		Prepared(true))
+	if err != nil {
+		return 0, err
+	}
+
 	var count int
-	if err := d.pool.QueryRow(ctx, d.lenSQL, d.queue).Scan(&count); err != nil {
+	if err := d.pool.QueryRow(ctx, sql, args...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("pgtaskqueue: dead-letter len: %w", err)
 	}
 	return count, nil

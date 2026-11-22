@@ -44,7 +44,7 @@ The in-memory backend loses all work on crash. Operators already run Postgres in
 - Ordering is a backend property: `ModePriority` (priority desc, seq asc) or `ModeFIFO` (seq asc), configured at construction; `WithMode` on Queue is ignored when a custom backend is set.
 - `ReapExpired` must return expired leases **without** mutating them; `Queue.route` then `Nack`s (requeue or drop) after optional `DeadLetter.Add`.
 - Reconstructed tasks used for DLQ and `Redrive` must still carry `Type` + `Payload` so they can be re-enqueued.
-- Target PostgreSQL schema is a required construction/migration parameter (not hard-coded to `public`). Tables are schema-qualified at query time (same idea as `pgqs-harness` `BaseDAO` / `mgr.TargetSchema`). Empty schema is an error.
+- Target PostgreSQL schema is a required construction parameter (not hard-coded to `public`); migrations take it from the database URL's `search_path`. Tables are schema-qualified at query time (same idea as `pgqs-harness` `BaseDAO`). Empty schema is an error for the constructors and `AddQueuePartition`.
 
 ## Approaches considered
 
@@ -62,7 +62,7 @@ Task round-trip (chosen earlier): **envelope + type registry**, payload is opaqu
 
 ```
 pgqs-taskqueue/
-  pkg/database/          # embed migrations; RollOut / RollDown into a target schema
+  pkg/database/          # embed migrations; RollOut / RollDown; AddQueuePartition
   pkg/pgtaskqueue/       # Backend, DeadLetter, registry, DurableTask
 ```
 
@@ -74,7 +74,7 @@ Future shape (out of scope here): a service uses `pgqs-tenants` to create/select
 
 Therefore:
 
-- `database.RollOut(ctx, dbURL, targetSchema)` / `RollDown(...)` must apply embedded migrations into `targetSchema` (via harness `mgr.Config.TargetSchema` / `search_path`, same pattern tenants use for per-tenant DDL).
+- `database.RollOut(ctx, dbURL)` / `RollDown(ctx, dbURL)` apply the embedded migrations through the harness `db.RollOut` / `db.RollDown`. The target schema comes from the URL's `search_path` (quoted for mixed-case names); the caller creates the schema first. `migrate.ErrNoChange` is not an error.
 - `NewBackend` / `NewDeadLetter` take `schema` (required) and qualify all table references (`schema.task_queues`, etc.). Do not rely on the pool’s ambient `search_path` alone.
 - `queue_name` still scopes logical queues **within** a schema; tenant isolation is the schema, not `queue_name`.
 
@@ -147,15 +147,16 @@ Primary key / uniqueness: builder choice — recommend `(queue_name, id)` unique
 | `id` | task id |
 | `seq`, `priority`, `type`, `payload` | same envelope |
 | `reason` | text |
-| `attempts` | copied from the task row's `attempt` at Add time; 0 when no task row exists |
+| `attempts` | copied from the task row's `attempt` at Add time |
 | `dead_at` | timestamptz |
 
-Implements `Add` / `List` / `Remove` / `Len`. `Add` overwrites by id (same as memory DLQ map semantics).
+Implements `Add` / `List` / `Remove` / `Len`. `Add` overwrites by id (same as memory DLQ map semantics). `Add` inserts only while the task row still exists (one `INSERT … SELECT` from `task_queues`); otherwise it writes nothing and returns nil. Upstream `route` adds before dropping the row, so a second settler (another reaper, or a reaper racing a worker's Ack) cannot overwrite the entry or dead-letter a finished task.
 
 ### Construction sketch
 
 ```go
-if err := database.RollOut(ctx, dbURL, tenantSchema); err != nil { /* ... */ }
+// migrateURL is dbURL with search_path set to tenantSchema; the schema already exists.
+if err := database.RollOut(ctx, migrateURL); err != nil { /* ... */ }
 
 backend, err := pgtaskqueue.NewBackend(pool, tenantSchema,
     pgtaskqueue.WithQueueName("default"),

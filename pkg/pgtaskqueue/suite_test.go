@@ -10,6 +10,8 @@ import (
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
 	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
+	"github.com/doug-martin/goqu/v9"
+	"github.com/doug-martin/goqu/v9/exp"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/suite"
@@ -107,12 +109,19 @@ func echoTask(id, seq uint64, priority taskqueue.Priority, payload string) *Byte
 func (s *BackendSuite) leasedRows(schema, queue string) int {
 	s.T().Helper()
 
+	return s.countRows(goqu.S(schema).Table(tasksTable),
+		goqu.C(colQueueName).Eq(queue), goqu.C(colLeaseToken).IsNotNull())
+}
+
+// countRows counts the rows of table matching every condition.
+func (s *BackendSuite) countRows(table exp.IdentifierExpression, where ...exp.Expression) int {
+	s.T().Helper()
+
+	sql, args, err := postgres.SQL().From(table).Select(goqu.COUNT(goqu.Star())).Where(where...).Prepared(true).ToSQL()
+	s.Require().NoError(err)
+
 	var count int
-	query := fmt.Sprintf(
-		`SELECT count(*) FROM %q.task_queues WHERE queue_name = $1 AND lease_token IS NOT NULL`,
-		schema,
-	)
-	s.Require().NoError(s.pool.QueryRow(s.ctx, query, queue).Scan(&count))
+	s.Require().NoError(s.pool.QueryRow(s.ctx, sql, args...).Scan(&count))
 	return count
 }
 

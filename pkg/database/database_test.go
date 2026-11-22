@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
+	"github.com/doug-martin/goqu/v9"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/suite"
@@ -126,12 +128,14 @@ func (s *DatabaseSuite) schemaURL(schema string) string {
 
 func (s *DatabaseSuite) tableExists(schema, table string) bool {
 	s.T().Helper()
-	var exists bool
-	err := s.pool.QueryRow(s.ctx,
-		"SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)",
-		schema, table,
-	).Scan(&exists)
+	sql, args, err := postgres.SQL().From(goqu.S("information_schema").Table("tables")).
+		Select(goqu.COUNT(goqu.Star())).
+		Where(goqu.C("table_schema").Eq(schema), goqu.C("table_name").Eq(table)).
+		Prepared(true).
+		ToSQL()
 	s.Require().NoError(err)
 
-	return exists
+	var count int
+	s.Require().NoError(s.pool.QueryRow(s.ctx, sql, args...).Scan(&count))
+	return count > 0
 }

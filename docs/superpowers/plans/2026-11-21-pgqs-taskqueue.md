@@ -14,7 +14,7 @@
 
 - Module path: `github.com/barnowlsnest/pgqs-taskqueue` (no `/vN` until a breaking v2).
 - Go `1.27`; mirror dependency majors from `pgqs-leaderelection` (`pgqs-harness/v2`, testify, testcontainers) and take `go-asynctasklib/v2` as a direct require.
-- Target schema is **required** on `RollOut`/`RollDown` and on `NewBackend`/`NewDeadLetter`; empty schema → error (`db.ErrEmptySchema` or local sentinel wrapping the same idea).
+- Target schema is **required** on `NewBackend`/`NewDeadLetter` and `AddQueuePartition`; empty schema → error. `RollOut`/`RollDown` take it from the URL's `search_path` instead, and the caller creates the schema.
 - Tables are always schema-qualified in SQL; do not depend on ambient `search_path` for runtime queries.
 - `DurableTask` = `taskqueue.Task` + `Type() string` + `Payload() []byte`; enqueue/DLQ reject non-durable tasks with `ErrNotDurable`.
 - Map empty claim → `taskqueue.ErrQueueEmpty`; missing lease token → `taskqueue.ErrLeaseNotFound`; nil task → `taskqueue.ErrTaskNil`.
@@ -39,15 +39,17 @@ pgqs-taskqueue/
   LICENSE / README.md / CLAUDE.md / .gitignore / .golangci.yaml
   .github/workflows/build.yml
   .github/workflows/lint.yml
-  .github/CODEOWNERS          # copy from sister if present
   pkg/database/
-    database.go                 # RollOut / RollDown(ctx, dbURL, targetSchema)
+    database.go                 # RollOut / RollDown(ctx, dbURL)
     database_test.go
+    partition.go                # AddQueuePartition -> add_queue_partition()
+    partition_test.go
     migrations/
       000001_taskqueue_tables.up.sql
       000001_taskqueue_tables.down.sql
   pkg/pgtaskqueue/
-    durable.go                  # DurableTask, Envelope helper (optional)
+    durable.go                  # DurableTask, Codec
+    envelope.go                 # raw envelope for undecodable rows
     registry.go                 # Codec, Registry
     errors.go
     options.go                  # shared options: queue name, mode, registry
@@ -68,11 +70,11 @@ pgqs-taskqueue/
 - Test: `pkg/database/database_test.go`
 
 **Interfaces:**
-- Consumes: `pgqs-harness/v2/mgr` (`mgr.Up`/`mgr.Down` with `TargetSchema`), golang-migrate `iofs`
+- Consumes: `pgqs-harness/v2/db` (`db.RollOut`/`db.RollDown` over the embedded FS)
 - Produces:
-  - `func RollOut(ctx context.Context, dbURL, targetSchema string) error`
-  - `func RollDown(ctx context.Context, dbURL, targetSchema string) error`
-  - Tables in `targetSchema`: `task_queues`, `dead_letters` (columns per spec)
+  - `func RollOut(ctx context.Context, dbURL string) error`
+  - `func RollDown(ctx context.Context, dbURL string) error`
+  - Tables in the URL's `search_path` schema: `task_queues`, `dead_letters` (columns per spec)
 
 **Migration shape (up):**
 - `task_queues`: `queue_name text not null`, `id bigint not null`, `seq bigint not null`, `priority bigint not null`, `type text not null`, `payload bytea not null`, `attempt int not null default 0`, `lease_token text null`, `lease_deadline timestamptz null`, `created_at timestamptz not null default now()`, `primary key (queue_name, id)`
@@ -82,7 +84,7 @@ pgqs-taskqueue/
 - `dead_letters`: `queue_name`, `id`, `seq`, `priority`, `type`, `payload`, `reason text not null`, `attempts int not null default 0`, `dead_at timestamptz not null default now()`, `primary key (queue_name, id)`
 - Both tables `PARTITION BY LIST (queue_name)` with `DEFAULT` partitions `task_queues_default` / `dead_letters_default`; migration-defined SQL function `add_queue_partition(queue)` (called by `database.AddQueuePartition`) adds `<table>_q_<queue>` pairs (errors on >63-byte names, existing partitions, or rows already in the default partition).
 
-**RollOut behavior:** reject empty `targetSchema`; `CREATE SCHEMA IF NOT EXISTS` for that schema (quoted identifier via pgx if needed — prefer migrate connection with `search_path` set and a first statement `CREATE SCHEMA IF NOT EXISTS`); then `mgr.Up` with `TargetSchema`. Treat `migrate.ErrNoChange` as success. `RollDown` uses `mgr.Down` with the same schema; empty schema rejected.
+**RollOut behavior:** no schema argument; the target schema is the URL's `search_path` (quoted for mixed-case names) and must already exist (the caller creates it). Runs harness `db.RollOut` over the embedded migrations; `migrate.ErrNoChange` is success. `RollDown` runs `db.RollDown` the same way.
 
 - [ ] **Step 1: Scaffold module + chrome**
 
@@ -90,7 +92,7 @@ Init git if needed. `go mod init github.com/barnowlsnest/pgqs-taskqueue`, set `g
 
 - [ ] **Step 2: Write failing test `TestDatabaseSuite/TestRollOutCreatesTablesInTargetSchema`**
 
-Assertions: create container; `RollOut(ctx, connStr, "tq_tenant_a")`; query `information_schema.tables` for schema `tq_tenant_a` and names `task_queues`, `dead_letters` → true; same names in `public` → false. Second test: `RollOut(ctx, connStr, "")` → error.
+Assertions: create container; create schema `tq_tenant_a`; `RollOut(ctx, <connStr with search_path=tq_tenant_a>)`; query `information_schema.tables` for schema `tq_tenant_a` and names `task_queues`, `dead_letters` → true; same names in `public` → false.
 
 - [ ] **Step 3: Run test — expect fail**
 
@@ -206,7 +208,7 @@ Run: `go test ./pkg/pgtaskqueue/ -run TestBackendSuite -v`
 
 - [ ] **Step 3: Implement `NewBackend` + methods**
 
-Use goqu or parameterized SQL; schema-qualify every table. Generate lease tokens with `github.com/google/uuid`.
+Build every query with goqu through pgqs-harness `postgres.SQL()` (`Prepared(true)`), schema-qualifying tables with `goqu.S(schema).Table(...)`. Generate lease tokens with `github.com/google/uuid`.
 
 - [ ] **Step 4: Run — expect pass**
 
@@ -270,7 +272,7 @@ EOF
 
 **Files:**
 - Create: `pkg/pgtaskqueue/queue_integration_test.go`
-- Modify: `README.md` (install, RollOut with schema, registry, NewBackend/NewDeadLetter, `taskqueue.New` example)
+- Modify: `README.md` (install, schema creation + RollOut via search_path, registry, NewBackend/NewDeadLetter, `taskqueue.New` example)
 - Test: `pkg/pgtaskqueue/queue_integration_test.go`
 
 **Interfaces:**
@@ -290,7 +292,7 @@ Run: `go test ./pkg/pgtaskqueue/ -run TestQueueIntegrationSuite -v`
 
 - [ ] **Step 3: Fix any gaps; write README example**
 
-Example must show `database.RollOut(ctx, dbURL, schema)`, registry register, `NewBackend`/`NewDeadLetter` with schema, and `taskqueue.New`.
+Example must show creating the schema and `database.RollOut(ctx, migrateURL)`, registry register, `NewBackend`/`NewDeadLetter` with schema, and `taskqueue.New`.
 
 - [ ] **Step 4: Full verify**
 

@@ -1,33 +1,49 @@
 package database
 
 import (
-	"fmt"
 	"strings"
+
+	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
+	"github.com/doug-martin/goqu/v9"
 )
 
 // partitionOf reports which partition holds the row for queue in table.
 func (s *DatabaseSuite) partitionOf(schema, table, queue string) string {
 	s.T().Helper()
 
+	sql, args, err := postgres.SQL().From(goqu.S(schema).Table(table)).
+		Select(goqu.L("tableoid::regclass::text")).
+		Where(goqu.C("queue_name").Eq(queue)).
+		Limit(1).
+		Prepared(true).
+		ToSQL()
+	s.Require().NoError(err)
+
 	var partition string
-	query := fmt.Sprintf(`SELECT tableoid::regclass::text FROM %q.%q WHERE queue_name = $1 LIMIT 1`, schema, table)
-	s.Require().NoError(s.pool.QueryRow(s.ctx, query, queue).Scan(&partition))
+	s.Require().NoError(s.pool.QueryRow(s.ctx, sql, args...).Scan(&partition))
 	return partition
 }
 
 func (s *DatabaseSuite) insertTask(schema, queue string) error {
 	s.T().Helper()
-	query := fmt.Sprintf(`INSERT INTO %q.task_queues (queue_name, id, seq, priority, type, payload)
-		VALUES ($1, 1, 1, 0, 't', ''::bytea)`, schema)
-	_, err := s.pool.Exec(s.ctx, query, queue)
-	return err
+	return s.insert(schema, "task_queues", goqu.Record{
+		"queue_name": queue, "id": 1, "seq": 1, "priority": 0, "type": "t", "payload": []byte{},
+	})
 }
 
 func (s *DatabaseSuite) insertDeadLetter(schema, queue string) error {
 	s.T().Helper()
-	query := fmt.Sprintf(`INSERT INTO %q.dead_letters (queue_name, id, seq, priority, type, payload, reason)
-		VALUES ($1, 1, 1, 0, 't', ''::bytea, 'boom')`, schema)
-	_, err := s.pool.Exec(s.ctx, query, queue)
+	return s.insert(schema, "dead_letters", goqu.Record{
+		"queue_name": queue, "id": 1, "seq": 1, "priority": 0, "type": "t", "payload": []byte{}, "reason": "boom",
+	})
+}
+
+func (s *DatabaseSuite) insert(schema, table string, row goqu.Record) error {
+	s.T().Helper()
+	sql, args, err := postgres.SQL().Insert(goqu.S(schema).Table(table)).Rows(row).Prepared(true).ToSQL()
+	s.Require().NoError(err)
+
+	_, err = s.pool.Exec(s.ctx, sql, args...)
 	return err
 }
 
@@ -71,6 +87,10 @@ func (s *DatabaseSuite) TestAddQueuePartitionMixedCaseSchemaAndQueue() {
 	s.True(s.tableExists(schema, "task_queues_q_Email's"))
 	s.True(s.tableExists(schema, "dead_letters_q_Email's"))
 	s.Require().NoError(s.insertTask(schema, "Email's"))
+	s.Require().NoError(s.insertDeadLetter(schema, "Email's"))
+
+	s.Equal(`"TqPartition_Mixed"."task_queues_q_Email's"`, s.partitionOf(schema, "task_queues", "Email's"))
+	s.Equal(`"TqPartition_Mixed"."dead_letters_q_Email's"`, s.partitionOf(schema, "dead_letters", "Email's"))
 }
 
 func (s *DatabaseSuite) TestAddQueuePartitionTwiceFails() {
@@ -78,7 +98,7 @@ func (s *DatabaseSuite) TestAddQueuePartitionTwiceFails() {
 	s.Require().NoError(s.rollOut(schema))
 
 	s.Require().NoError(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
-	s.Error(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
+	s.ErrorContains(AddQueuePartition(s.ctx, s.connStr, schema, "email"), "already exists")
 }
 
 // Rows already in the default partition block the partition; the transaction
@@ -88,7 +108,7 @@ func (s *DatabaseSuite) TestAddQueuePartitionFailsWhenDefaultHoldsRows() {
 	s.Require().NoError(s.rollOut(schema))
 	s.Require().NoError(s.insertDeadLetter(schema, "email"))
 
-	s.Error(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
+	s.ErrorContains(AddQueuePartition(s.ctx, s.connStr, schema, "email"), "would be violated by some row")
 
 	s.False(s.tableExists(schema, "task_queues_q_email"))
 	s.False(s.tableExists(schema, "dead_letters_q_email"))
@@ -107,9 +127,14 @@ func (s *DatabaseSuite) TestAddQueuePartitionNameLength() {
 	s.False(s.tableExists(schema, "task_queues_q_"+tooLong))
 }
 
+// The schema is rolled out first so the empty-queue error comes from the SQL
+// function's own check, not from the function being missing.
 func (s *DatabaseSuite) TestAddQueuePartitionRejectsEmptyArgs() {
-	s.Error(AddQueuePartition(s.ctx, s.connStr, "", "email"))
-	s.Error(AddQueuePartition(s.ctx, s.connStr, testSchema, ""))
+	const schema = "tq_partition_empty"
+	s.Require().NoError(s.rollOut(schema))
+
+	s.ErrorContains(AddQueuePartition(s.ctx, s.connStr, "", "email"), "target schema is required")
+	s.ErrorContains(AddQueuePartition(s.ctx, s.connStr, schema, ""), "queue name is required")
 }
 
 func (s *DatabaseSuite) TestRollDownDropsPartitions() {
@@ -124,7 +149,7 @@ func (s *DatabaseSuite) TestRollDownDropsPartitions() {
 	}
 
 	// The function must be dropped too, or rolling out again would fail on it.
-	s.Error(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
+	s.ErrorContains(AddQueuePartition(s.ctx, s.connStr, schema, "email"), "does not exist")
 	s.Require().NoError(s.rollOut(schema))
 	s.Require().NoError(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
 }

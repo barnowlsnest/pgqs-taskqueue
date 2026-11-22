@@ -11,8 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-var _ taskqueue.Backend = (*Backend)(nil)
-
 func (s *BackendSuite) claimIDs(backend *Backend, count int) []uint64 {
 	s.T().Helper()
 
@@ -205,11 +203,12 @@ func (s *BackendSuite) TestEnqueueRejectsValuesAboveBigint() {
 	huge := uint64(math.MaxInt64) + 1
 
 	for name, task := range map[string]*BytesTask{
-		"id":  {id: huge, seq: 1, typeName: testType},
-		"seq": {id: 1, seq: huge, typeName: testType},
+		"id":       {id: huge, seq: 1, typeName: testType},
+		"seq":      {id: 1, seq: huge, typeName: testType},
+		"priority": {id: 1, seq: 1, priority: taskqueue.Priority(huge), typeName: testType},
 	} {
 		s.Run(name, func() {
-			s.Error(backend.Enqueue(s.ctx, task))
+			s.ErrorContains(backend.Enqueue(s.ctx, task), "greater than maximum value")
 		})
 	}
 	n, err := backend.Len(s.ctx)
@@ -238,7 +237,47 @@ func (s *BackendSuite) TestReapExpiredIsBatched() {
 
 	for _, l := range expired {
 		s.NotEqual(uint64(reapBatchSize+1), l.Task().ID(), "the last-claimed lease must wait for the next sweep")
+		s.Require().NoError(backend.Ack(s.ctx, l.Token()))
 	}
+
+	s.Require().Eventually(func() bool {
+		var err error
+		expired, err = backend.ReapExpired(s.ctx, time.Now())
+		return err == nil && len(expired) == 1
+	}, 5*time.Second, 25*time.Millisecond, "the next sweep must return the lease left over")
+	s.Equal(uint64(reapBatchSize+1), expired[0].Task().ID())
+}
+
+// failingCodec decodes nothing: every Unmarshal fails with errCorruptPayload.
+type failingCodec struct{ typeName string }
+
+var errCorruptPayload = errors.New("corrupt payload")
+
+func (c failingCodec) Type() string { return c.typeName }
+
+func (c failingCodec) Unmarshal(uint64, uint64, taskqueue.Priority, []byte) (DurableTask, error) {
+	return nil, errCorruptPayload
+}
+
+// A registered codec that fails to decode is handled like a missing one: the
+// claim returns the raw envelope, and its Do keeps both errors in the chain.
+func (s *BackendSuite) TestClaimCodecFailureReturnsEnvelope() {
+	broken := NewRegistry()
+	s.Require().NoError(broken.Register(failingCodec{typeName: "broken"}))
+	backend, err := NewBackend(s.pool, testSchema, WithQueueName(s.queueName), WithRegistry(broken))
+	s.Require().NoError(err)
+	s.Require().NoError(backend.Enqueue(s.ctx, &BytesTask{id: 1, seq: 1, typeName: "broken", payload: []byte("raw")}))
+
+	lease, err := backend.Claim(s.ctx, testVisibility)
+
+	s.Require().NoError(err)
+	raw, ok := lease.Task().(DurableTask)
+	s.Require().True(ok)
+	s.Equal("broken", raw.Type())
+	s.Equal([]byte("raw"), raw.Payload())
+	doErr := raw.Do(s.ctx)
+	s.ErrorIs(doErr, ErrUnknownType)
+	s.ErrorIs(doErr, errCorruptPayload)
 }
 
 func (s *BackendSuite) TestDuplicateID() {

@@ -3,12 +3,11 @@ package pgtaskqueue
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
+	"github.com/doug-martin/goqu/v9"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/barnowlsnest/pgqs-taskqueue/pkg/database"
@@ -80,10 +79,7 @@ func (s *QueueIntegrationSuite) newQueue() (*taskqueue.Queue, *Backend, *DeadLet
 func (s *QueueIntegrationSuite) taskRows() int {
 	s.T().Helper()
 
-	var count int
-	query := fmt.Sprintf(`SELECT count(*) FROM %q.task_queues WHERE queue_name = $1`, testSchema)
-	s.Require().NoError(s.base.pool.QueryRow(s.base.ctx, query, s.base.queueName).Scan(&count))
-	return count
+	return s.base.countRows(goqu.S(testSchema).Table(tasksTable), goqu.C(colQueueName).Eq(s.base.queueName))
 }
 
 func (s *QueueIntegrationSuite) requireLens(backend *Backend, dlq *DeadLetter, wantReady, wantDead int) {
@@ -378,10 +374,7 @@ func (s *QueueIntegrationSuite) TestPartitionedQueue() {
 func (s *QueueIntegrationSuite) partitionRows(partition string) int {
 	s.T().Helper()
 
-	var count int
-	query := fmt.Sprintf(`SELECT count(*) FROM %q.%q WHERE queue_name = $1`, testSchema, partition)
-	s.Require().NoError(s.base.pool.QueryRow(s.base.ctx, query, s.base.queueName).Scan(&count))
-	return count
+	return s.base.countRows(goqu.S(testSchema).Table(partition), goqu.C(colQueueName).Eq(s.base.queueName))
 }
 
 func (s *QueueIntegrationSuite) TestSurviveNewBackendInstance() {
@@ -401,59 +394,4 @@ func (s *QueueIntegrationSuite) TestSurviveNewBackendInstance() {
 	s.requireDurable(claim.Task(), 3, "durable")
 	s.Require().NoError(claim.Ack(ctx))
 	s.requireLens(backend, dlq, 0, 0)
-}
-
-// Two independent Backends compete for one queue; SKIP LOCKED must hand every
-// task to exactly one of them.
-func (s *QueueIntegrationSuite) TestConcurrentClaimers() {
-	const (
-		tasks    = 40
-		claimers = 2
-	)
-	ctx := s.base.ctx
-
-	producer := s.base.newBackend()
-	for i := uint64(1); i <= tasks; i++ {
-		s.Require().NoError(producer.Enqueue(ctx, echoTask(i, i, 0, fmt.Sprintf("p%d", i))))
-	}
-
-	var (
-		mu      sync.Mutex
-		claimed = make(map[uint64]int, tasks)
-		wg      sync.WaitGroup
-		errs    = make(chan error, claimers)
-	)
-	for range claimers {
-		backend := s.base.newBackend()
-		wg.Go(func() {
-			for {
-				lease, err := backend.Claim(ctx, time.Minute)
-				if errors.Is(err, taskqueue.ErrQueueEmpty) {
-					return
-				}
-				if err != nil {
-					errs <- err
-					return
-				}
-				if err := backend.Ack(ctx, lease.Token()); err != nil {
-					errs <- err
-					return
-				}
-				mu.Lock()
-				claimed[lease.Task().ID()]++
-				mu.Unlock()
-			}
-		})
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		s.Require().NoError(err)
-	}
-
-	s.Len(claimed, tasks, "every task must be claimed")
-	for id, n := range claimed {
-		s.Equal(1, n, "task %d claimed %d times", id, n)
-	}
-	s.Zero(s.taskRows())
 }

@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
+	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
+	"github.com/doug-martin/goqu/v9"
 	"github.com/stretchr/testify/suite"
 )
-
-var _ taskqueue.DeadLetter = (*DeadLetter)(nil)
 
 // DeadLetterSuite reuses BackendSuite's setup and helpers by driving a
 // BackendSuite instance bound to this suite's *testing.T. It starts its own
@@ -51,6 +51,38 @@ func (s *DeadLetterSuite) newDeadLetter() *DeadLetter {
 	return dlq
 }
 
+// seedTaskRow inserts the backend row Add copies from, as taskqueue.Queue
+// leaves it in place until after Add. Without it Add writes nothing.
+func (s *DeadLetterSuite) seedTaskRow(queue string, id uint64, attempt int) {
+	s.T().Helper()
+
+	sql, args, err := postgres.SQL().Insert(goqu.S(testSchema).Table(tasksTable)).
+		Rows(goqu.Record{
+			colQueueName: queue, colID: id, colSeq: 0, colPriority: 0, colType: "", colPayload: []byte{}, colAttempt: attempt,
+		}).
+		OnConflict(goqu.DoUpdate(colQueueName+", "+colID, goqu.Record{colAttempt: goqu.T("excluded").Col(colAttempt)})).
+		Prepared(true).
+		ToSQL()
+	s.Require().NoError(err)
+
+	_, err = s.base.pool.Exec(s.base.ctx, sql, args...)
+	s.Require().NoError(err)
+}
+
+// dropTaskRow deletes the backend row, as Ack or the dead-letter Nack does.
+func (s *DeadLetterSuite) dropTaskRow(queue string, id uint64) {
+	s.T().Helper()
+
+	sql, args, err := postgres.SQL().Delete(goqu.S(testSchema).Table(tasksTable)).
+		Where(goqu.C(colQueueName).Eq(queue), goqu.C(colID).Eq(id)).
+		Prepared(true).
+		ToSQL()
+	s.Require().NoError(err)
+
+	_, err = s.base.pool.Exec(s.base.ctx, sql, args...)
+	s.Require().NoError(err)
+}
+
 func (s *DeadLetterSuite) TestAddListRemoveLen() {
 	ctx := s.base.ctx
 	dlq := s.newDeadLetter()
@@ -60,7 +92,9 @@ func (s *DeadLetterSuite) TestAddListRemoveLen() {
 	s.Zero(n)
 
 	before := time.Now()
+	s.seedTaskRow(s.base.queueName, 1, 1)
 	s.Require().NoError(dlq.Add(ctx, echoTask(1, 10, taskqueue.PriorityHigh, "one"), errors.New("boom one")))
+	s.seedTaskRow(s.base.queueName, 2, 1)
 	s.Require().NoError(dlq.Add(ctx, echoTask(2, 20, taskqueue.PriorityLow, "two"), errors.New("boom two")))
 
 	n, err = dlq.Len(ctx)
@@ -111,6 +145,7 @@ func (s *DeadLetterSuite) TestAddOverwritesSameID() {
 	ctx := s.base.ctx
 	dlq := s.newDeadLetter()
 
+	s.seedTaskRow(s.base.queueName, 5, 1)
 	s.Require().NoError(dlq.Add(ctx, echoTask(5, 1, taskqueue.PriorityLow, "first"), errors.New("first failure")))
 	s.Require().NoError(dlq.Add(ctx, echoTask(5, 2, taskqueue.PriorityHigh, "second"), errors.New("second failure")))
 
@@ -145,6 +180,7 @@ func (s *DeadLetterSuite) TestAddRejectsNonDurable() {
 func (s *DeadLetterSuite) TestAddNilReason() {
 	dlq := s.newDeadLetter()
 
+	s.seedTaskRow(s.base.queueName, 1, 1)
 	s.Require().NoError(dlq.Add(s.base.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "x"), nil))
 
 	listed, err := dlq.List(s.base.ctx, 0)
@@ -152,15 +188,17 @@ func (s *DeadLetterSuite) TestAddNilReason() {
 	s.Require().Len(listed, 1)
 }
 
-// Supersedes the earlier "error on first undecodable row" pin: one poison row
-// must not block listing (and therefore Redrive) for the whole queue.
+// One undecodable row must not block listing (and therefore Redrive) for the
+// whole queue: it comes back as a raw envelope next to the decodable rows.
 func (s *DeadLetterSuite) TestListUnknownTypeReturnsEnvelope() {
 	ctx := s.base.ctx
 	full := s.newDeadLetter()
 	ghost := &BytesTask{
 		id: 1, seq: 4, priority: taskqueue.PriorityHigh, typeName: "ghost", payload: []byte("raw-bytes"),
 	}
+	s.seedTaskRow(s.base.queueName, 1, 1)
 	s.Require().NoError(full.Add(ctx, ghost, errors.New("boom")))
+	s.seedTaskRow(s.base.queueName, 2, 1)
 	s.Require().NoError(full.Add(ctx, echoTask(2, 5, taskqueue.PriorityNormal, "known"), errors.New("bang")))
 
 	onlyEcho := NewRegistry()
@@ -197,6 +235,7 @@ func (s *DeadLetterSuite) TestListReturnsOldestFirst() {
 
 	// Higher ids die first so dead_at, not the id tie-break, decides the order.
 	for _, id := range []uint64{3, 2, 1} {
+		s.seedTaskRow(s.base.queueName, id, 1)
 		s.Require().NoError(dlq.Add(ctx, echoTask(id, id, taskqueue.PriorityNormal, ""), errors.New("boom")))
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -216,18 +255,50 @@ func (s *DeadLetterSuite) TestListReturnsOldestFirst() {
 	s.Equal(uint64(2), limited[1].Task.ID())
 }
 
-// Without a matching task row (Add called directly) there is no attempt count
-// to copy, so it is stored as 0.
-func (s *DeadLetterSuite) TestAddWithoutTaskRowStoresZeroAttempts() {
+// Without a task row (already acked, or dead-lettered by another settler)
+// Add must write nothing and still succeed.
+func (s *DeadLetterSuite) TestAddWithoutTaskRowIsNoop() {
 	ctx := s.base.ctx
 	dlq := s.newDeadLetter()
+
+	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, ""), errors.New("boom")))
+
+	n, err := dlq.Len(ctx)
+	s.Require().NoError(err)
+	s.Zero(n)
+}
+
+// Attempts is copied from the task row at Add time.
+func (s *DeadLetterSuite) TestAddCopiesAttemptsFromTaskRow() {
+	ctx := s.base.ctx
+	dlq := s.newDeadLetter()
+	s.seedTaskRow(s.base.queueName, 1, 3)
 
 	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, ""), errors.New("boom")))
 
 	listed, err := dlq.List(ctx, 0)
 	s.Require().NoError(err)
 	s.Require().Len(listed, 1)
-	s.Zero(listed[0].Attempts)
+	s.Equal(3, listed[0].Attempts)
+}
+
+// Two settlers dead-letter the same task: the first adds and drops the row,
+// so the late one must leave the first entry (attempts, reason) untouched.
+func (s *DeadLetterSuite) TestLateSecondSettlerKeepsFirstEntry() {
+	ctx := s.base.ctx
+	dlq := s.newDeadLetter()
+	s.seedTaskRow(s.base.queueName, 1, 3)
+
+	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "first"), errors.New("first")))
+	s.dropTaskRow(s.base.queueName, 1)
+	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "late"), errors.New("late")))
+
+	listed, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(listed, 1)
+	s.Equal(3, listed[0].Attempts)
+	s.EqualError(listed[0].Reason, "first")
+	s.Equal([]byte("first"), listed[0].Task.(DurableTask).Payload())
 }
 
 func (s *DeadLetterSuite) TestAddRejectsValuesAboveBigint() {
@@ -235,11 +306,12 @@ func (s *DeadLetterSuite) TestAddRejectsValuesAboveBigint() {
 	huge := uint64(math.MaxInt64) + 1
 
 	for name, task := range map[string]*BytesTask{
-		"id":  {id: huge, seq: 1, typeName: testType},
-		"seq": {id: 1, seq: huge, typeName: testType},
+		"id":       {id: huge, seq: 1, typeName: testType},
+		"seq":      {id: 1, seq: huge, typeName: testType},
+		"priority": {id: 1, seq: 1, priority: taskqueue.Priority(huge), typeName: testType},
 	} {
 		s.Run(name, func() {
-			s.Error(dlq.Add(s.base.ctx, task, errors.New("boom")))
+			s.ErrorContains(dlq.Add(s.base.ctx, task, errors.New("boom")), "greater than maximum value")
 		})
 	}
 	n, err := dlq.Len(s.base.ctx)
@@ -254,7 +326,9 @@ func (s *DeadLetterSuite) TestQueueIsolation() {
 		WithQueueName(s.base.queueName+"_other"), WithRegistry(s.base.registry))
 	s.Require().NoError(err)
 
+	s.seedTaskRow(s.base.queueName, 1, 1)
 	s.Require().NoError(a.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "a"), errors.New("a")))
+	s.seedTaskRow(s.base.queueName+"_other", 1, 1)
 	s.Require().NoError(b.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "b"), errors.New("b")))
 	s.Require().NoError(a.Remove(ctx, 1))
 

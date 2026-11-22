@@ -22,15 +22,19 @@ task update   # go mod tidy with GOPRIVATE set for github.com/barnowlsnest/*
 
 This is a library with no `main` package:
 
-- `pkg/database` embeds migrations and exposes schema-targeted `RollOut`,
-  `RollDown`, and `AddQueuePartition` (both tables are list-partitioned by
-  queue name with default partitions).
+- `pkg/database` embeds migrations and exposes `RollOut`, `RollDown`, and
+  `AddQueuePartition` (both tables are list-partitioned by queue name with
+  default partitions).
 - `pkg/pgtaskqueue` implements durable taskqueue backend and dead-letter
   storage.
 
-The target schema is required on migration and storage constructors. Empty
-schemas are errors, and runtime queries must qualify table names instead of
-depending on an ambient `search_path`.
+`RollOut` and `RollDown` take the target schema from the database URL's
+`search_path` (quote mixed-case names); without one they migrate into the
+server default. They do not create the schema: the caller must create it first.
+
+`AddQueuePartition` and the storage constructors take the target schema as an
+argument. Empty schemas are errors there, and runtime queries must qualify table
+names instead of depending on an ambient `search_path`.
 
 ## Conventions
 

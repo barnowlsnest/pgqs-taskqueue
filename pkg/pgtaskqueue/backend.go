@@ -4,21 +4,30 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
 	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
+	"github.com/doug-martin/goqu/v9"
+	"github.com/doug-martin/goqu/v9/exp"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
-	tasksTable          = "task_queues"
-	pgUniqueViolation   = "23505"
-	orderPriorityClause = "priority DESC, seq ASC"
-	orderFIFOClause     = "seq ASC"
+	tasksTable        = "task_queues"
+	pgUniqueViolation = "23505"
+
+	colQueueName     = "queue_name"
+	colID            = "id"
+	colSeq           = "seq"
+	colPriority      = "priority"
+	colType          = "type"
+	colPayload       = "payload"
+	colAttempt       = "attempt"
+	colLeaseToken    = "lease_token"
+	colLeaseDeadline = "lease_deadline"
 
 	// reapBatchSize caps the expired leases loaded per sweep so a backlog
 	// after an outage is drained over several sweeps instead of all at once.
@@ -36,14 +45,8 @@ type Backend struct {
 	pool     *postgres.DBPool
 	queue    string
 	registry *Registry
-
-	enqueueSQL string
-	claimSQL   string
-	ackSQL     string
-	requeueSQL string
-	dropSQL    string
-	reapSQL    string
-	lenSQL     string
+	table    exp.IdentifierExpression
+	order    []exp.OrderedExpression
 }
 
 var _ taskqueue.Backend = (*Backend)(nil)
@@ -68,41 +71,37 @@ func NewBackend(pool *postgres.DBPool, schema string, opts ...Option) (*Backend,
 		return nil, errors.New("pgtaskqueue: registry is required (use WithRegistry)")
 	}
 
-	order := orderPriorityClause
+	order := []exp.OrderedExpression{goqu.C(colPriority).Desc(), goqu.C(colSeq).Asc()}
 	if cfg.mode == taskqueue.ModeFIFO {
-		order = orderFIFOClause
+		order = []exp.OrderedExpression{goqu.C(colSeq).Asc()}
 	}
-	table := pgx.Identifier{schema, tasksTable}.Sanitize()
 
 	return &Backend{
 		pool:     pool,
 		queue:    cfg.queueName,
 		registry: cfg.registry,
-
-		enqueueSQL: `INSERT INTO ` + table + ` (queue_name, id, seq, priority, type, payload)
-			VALUES ($1, $2, $3, $4, $5, $6)`,
-		claimSQL: `UPDATE ` + table + `
-			SET lease_token = $2,
-				lease_deadline = now() + make_interval(secs => $3::float8),
-				attempt = attempt + 1
-			WHERE (queue_name, id) IN (
-				SELECT queue_name, id FROM ` + table + `
-				WHERE queue_name = $1 AND lease_token IS NULL
-				ORDER BY ` + order + `
-				FOR UPDATE SKIP LOCKED
-				LIMIT 1
-			)
-			RETURNING id, seq, priority, type, payload, attempt, lease_deadline`,
-		ackSQL:     `DELETE FROM ` + table + ` WHERE queue_name = $1 AND lease_token = $2`,
-		requeueSQL: `UPDATE ` + table + ` SET lease_token = NULL, lease_deadline = NULL WHERE queue_name = $1 AND lease_token = $2`,
-		dropSQL:    `DELETE FROM ` + table + ` WHERE queue_name = $1 AND lease_token = $2`,
-		reapSQL: `SELECT id, seq, priority, type, payload, attempt, lease_token, lease_deadline
-			FROM ` + table + `
-			WHERE queue_name = $1 AND lease_token IS NOT NULL AND lease_deadline <= now()
-			ORDER BY lease_deadline, id
-			LIMIT ` + strconv.Itoa(reapBatchSize),
-		lenSQL: `SELECT count(*) FROM ` + table + ` WHERE queue_name = $1 AND lease_token IS NULL`,
+		table:    goqu.S(schema).Table(tasksTable),
+		order:    order,
 	}, nil
+}
+
+// sqlBuilder is satisfied by every prepared goqu dataset.
+type sqlBuilder interface {
+	ToSQL() (string, []any, error)
+}
+
+// build renders a prepared goqu dataset, wrapping a build failure with op.
+func build(op string, q sqlBuilder) (sql string, args []any, err error) {
+	sql, args, err = q.ToSQL()
+	if err != nil {
+		return "", nil, fmt.Errorf("pgtaskqueue: %s: build query: %w", op, err)
+	}
+	return sql, args, nil
+}
+
+// inQueue scopes a statement to this backend's queue.
+func (b *Backend) inQueue() exp.BooleanExpression {
+	return goqu.C(colQueueName).Eq(b.queue)
 }
 
 // Enqueue stores task as ready to claim. The task must implement DurableTask.
@@ -126,8 +125,19 @@ func (b *Backend) Enqueue(ctx context.Context, task taskqueue.Task) error {
 		payload = []byte{} // payload is NOT NULL; nil would encode as NULL
 	}
 
-	_, err := b.pool.Exec(ctx, b.enqueueSQL, b.queue, durable.ID(), durable.Seq(), durable.Priority(), durable.Type(), payload)
+	sql, args, err := build("enqueue", postgres.SQL().Insert(b.table).Rows(goqu.Record{
+		colQueueName: b.queue,
+		colID:        durable.ID(),
+		colSeq:       durable.Seq(),
+		colPriority:  durable.Priority(),
+		colType:      durable.Type(),
+		colPayload:   payload,
+	}).Prepared(true))
 	if err != nil {
+		return err
+	}
+
+	if _, err := b.pool.Exec(ctx, sql, args...); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation {
 			return fmt.Errorf("pgtaskqueue: duplicate task id %d in queue %q: %w", durable.ID(), b.queue, err)
@@ -151,6 +161,27 @@ func (b *Backend) Claim(ctx context.Context, visibility time.Duration) (taskqueu
 	}
 
 	token := uuid.NewString()
+	// A scalar subquery runs exactly once. An IN (...) semi-join may rescan
+	// it, and SKIP LOCKED would then lock and lease a second row.
+	next := postgres.SQL().From(b.table).
+		Select(colID).
+		Where(b.inQueue(), goqu.C(colLeaseToken).IsNull()).
+		Order(b.order...).
+		Limit(1).
+		ForUpdate(exp.SkipLocked)
+	sql, args, err := build("claim", postgres.SQL().Update(b.table).
+		Set(goqu.Record{
+			colLeaseToken:    token,
+			colLeaseDeadline: goqu.L("now() + make_interval(secs => ?::float8)", visibility.Seconds()),
+			colAttempt:       goqu.L(colAttempt + " + 1"),
+		}).
+		Where(b.inQueue(), goqu.C(colID).Eq(next)).
+		Returning(colID, colSeq, colPriority, colType, colPayload, colAttempt, colLeaseDeadline).
+		Prepared(true))
+	if err != nil {
+		return nil, err
+	}
+
 	var (
 		id, seq  uint64
 		priority taskqueue.Priority
@@ -159,7 +190,7 @@ func (b *Backend) Claim(ctx context.Context, visibility time.Duration) (taskqueu
 		attempt  int
 		deadline time.Time
 	)
-	err := b.pool.QueryRow(ctx, b.claimSQL, b.queue, token, visibility.Seconds()).
+	err = b.pool.QueryRow(ctx, sql, args...).
 		Scan(&id, &seq, &priority, &typeName, &payload, &attempt, &deadline)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, taskqueue.ErrQueueEmpty
@@ -174,23 +205,35 @@ func (b *Backend) Claim(ctx context.Context, visibility time.Duration) (taskqueu
 
 // Ack permanently removes the leased task.
 func (b *Backend) Ack(ctx context.Context, token string) error {
-	return b.release(ctx, b.ackSQL, token, "ack")
+	return b.release(ctx, "ack", postgres.SQL().Delete(b.table).Where(b.leased(token)).Prepared(true))
 }
 
 // Nack releases the lease. With requeue the task becomes claimable again and
 // keeps its attempt count; otherwise it is deleted.
 func (b *Backend) Nack(ctx context.Context, token string, requeue bool) error {
-	if requeue {
-		return b.release(ctx, b.requeueSQL, token, "nack")
+	if !requeue {
+		return b.release(ctx, "nack", postgres.SQL().Delete(b.table).Where(b.leased(token)).Prepared(true))
 	}
-	return b.release(ctx, b.dropSQL, token, "nack")
+	return b.release(ctx, "nack", postgres.SQL().Update(b.table).
+		Set(goqu.Record{colLeaseToken: nil, colLeaseDeadline: nil}).
+		Where(b.leased(token)).
+		Prepared(true))
 }
 
-func (b *Backend) release(ctx context.Context, sql, token, op string) error {
+// leased matches the row in this queue holding the lease token.
+func (b *Backend) leased(token string) exp.Expression {
+	return goqu.And(b.inQueue(), goqu.C(colLeaseToken).Eq(token))
+}
+
+func (b *Backend) release(ctx context.Context, op string, q sqlBuilder) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	tag, err := b.pool.Exec(ctx, sql, b.queue, token)
+	sql, args, err := build(op, q)
+	if err != nil {
+		return err
+	}
+	tag, err := b.pool.Exec(ctx, sql, args...)
 	if err != nil {
 		return fmt.Errorf("pgtaskqueue: %s: %w", op, err)
 	}
@@ -216,7 +259,17 @@ func (b *Backend) ReapExpired(ctx context.Context, _ time.Time) ([]taskqueue.Lea
 		return nil, err
 	}
 
-	rows, err := b.pool.Query(ctx, b.reapSQL, b.queue)
+	sql, args, err := build("reap", postgres.SQL().From(b.table).
+		Select(colID, colSeq, colPriority, colType, colPayload, colAttempt, colLeaseToken, colLeaseDeadline).
+		Where(b.inQueue(), goqu.C(colLeaseToken).IsNotNull(), goqu.C(colLeaseDeadline).Lte(goqu.L("now()"))).
+		Order(goqu.C(colLeaseDeadline).Asc(), goqu.C(colID).Asc()).
+		Limit(reapBatchSize).
+		Prepared(true))
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := b.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("pgtaskqueue: reap: %w", err)
 	}
@@ -252,8 +305,16 @@ func (b *Backend) Len(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
+	sql, args, err := build("len", postgres.SQL().From(b.table).
+		Select(goqu.COUNT(goqu.Star())).
+		Where(b.inQueue(), goqu.C(colLeaseToken).IsNull()).
+		Prepared(true))
+	if err != nil {
+		return 0, err
+	}
+
 	var count int
-	if err := b.pool.QueryRow(ctx, b.lenSQL, b.queue).Scan(&count); err != nil {
+	if err := b.pool.QueryRow(ctx, sql, args...).Scan(&count); err != nil {
 		return 0, fmt.Errorf("pgtaskqueue: len: %w", err)
 	}
 	return count, nil

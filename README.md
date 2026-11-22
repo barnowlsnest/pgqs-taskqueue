@@ -7,17 +7,18 @@ Requires Go 1.27+ and PostgreSQL.
 
 ## Database migrations
 
-Migrations require an explicit target schema. `RollOut` creates the schema
-when it does not exist and installs the taskqueue tables there.
+`RollOut` applies the embedded migrations and `RollDown` rolls them back. Both
+take the target schema from the database URL's `search_path` (quote mixed-case
+names, e.g. `search_path="TenantA"`); without one they migrate into the server
+default. They do not create the schema, so create it first. `RollOut` on an
+up-to-date database, or `RollDown` with nothing to roll back, is not an error.
 
 ```go
-if err := database.RollOut(ctx, dbURL, "tenant_tasks"); err != nil {
+// migrateURL is dbURL with search_path=tenant_tasks.
+if err := database.RollOut(ctx, migrateURL); err != nil {
 	return err
 }
 ```
-
-Use `database.RollDown(ctx, dbURL, "tenant_tasks")` to roll the migrations
-back. An empty schema is rejected by both functions.
 
 ### Per-queue partitions
 
@@ -34,11 +35,16 @@ if err := database.AddQueuePartition(ctx, dbURL, "tenant_tasks", "email"); err !
 
 This calls the `tenant_tasks.add_queue_partition('email')` SQL function that
 `RollOut` installs (it can also be called directly from SQL). It creates
-`task_queues_q_email` and `dead_letters_q_email` in one statement. Call it before the queue is first used: it fails if the default
-partitions already hold rows for that queue. It also fails if the partitions
-already exist, or if the queue name makes a partition name longer than 63
-bytes. Creating a partition briefly locks the parent table for every queue.
-`RollDown` drops all partitions with the tables.
+`task_queues_q_email` and `dead_letters_q_email` in one statement. Call it
+before the queue is first used: it fails if the default partitions already hold
+rows for that queue. It also fails if the partitions already exist, or if the
+queue name makes a partition name longer than 63 bytes.
+
+Creating a partition takes an `ACCESS EXCLUSIVE` lock on the parent table and
+its default partition and scans the default partition while holding it, so
+every queue in the schema waits for as long as that scan takes. Run it while
+the default partition is small, or set a `lock_timeout`. `RollDown` drops all
+partitions with the tables.
 
 ## Usage
 
@@ -56,16 +62,20 @@ concurrent use. Ids, seqs and priorities are stored as `bigint`, so values above
 ```go
 const schema = "tenant_tasks"
 
-// 1. Create the schema and tables (idempotent).
-if err := database.RollOut(ctx, dbURL, schema); err != nil {
-	return err
-}
-
 pool, err := pgxpool.New(ctx, dbURL)
 if err != nil {
 	return err
 }
 defer pool.Close()
+
+// 1. Create the schema, then migrate into it (both idempotent). migrateURL is
+//    dbURL with search_path=tenant_tasks.
+if _, err := pool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{schema}.Sanitize()); err != nil {
+	return err
+}
+if err := database.RollOut(ctx, migrateURL); err != nil {
+	return err
+}
 
 // 2. Register a codec for every durable task type.
 registry := pgtaskqueue.NewRegistry()
@@ -120,7 +130,9 @@ onto the queue.
 A claimed task whose type has no registered codec is not an error: its `Do`
 fails with `pgtaskqueue.ErrUnknownType`, so `Nack` retries or dead-letters it
 like any other failure, with the original type and payload kept. Expired leases
-are reaped in batches of up to 500 per sweep.
+are reaped in batches of up to 500 per sweep. A task is dead-lettered only
+while its row still exists, so when two processes settle the same lease (two
+reapers, or a reaper and a worker's late Ack) only the first one counts.
 
 ## Development
 
