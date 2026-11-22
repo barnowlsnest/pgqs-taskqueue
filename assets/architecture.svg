@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="500" viewBox="0 0 960 500" role="img" aria-labelledby="title desc">
+<title id="title">How pgqs-taskqueue works</title>
+<desc id="desc">A task is enqueued into task_queues, claimed by a worker, acked, or dead-lettered into dead_letters and redriven back.</desc>
+<defs><marker id="m-mut" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-mut"/></marker><marker id="m-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-acc"/></marker><marker id="m-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-ok"/></marker><marker id="m-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-err"/></marker><marker id="m-dl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-dl"/></marker><marker id="m-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-warn"/></marker><marker id="m-pg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-pg"/></marker></defs>
+<style>
+:root{--bg:#ffffff;--fg:#1f2328;--mut:#59636e;--line:#d0d7de;--card:#f6f8fa;
+--acc:#0969da;--accbg:#ddf4ff;--ok:#1a7f37;--okbg:#dafbe1;--warn:#9a6700;--warnbg:#fff8c5;
+--err:#cf222e;--errbg:#ffebe9;--dl:#8250df;--dlbg:#fbefff;--pg:#336791;--pgbg:#eef4fa}
+@media (prefers-color-scheme: dark){:root{--bg:#0d1117;--fg:#e6edf3;--mut:#9198a1;--line:#3d444d;--card:#151b23;
+--acc:#4493f8;--accbg:#0c2d4d;--ok:#3fb950;--okbg:#0f2d1a;--warn:#d29922;--warnbg:#2e2410;
+--err:#f85149;--errbg:#3a1416;--dl:#ab7df8;--dlbg:#25183f;--pg:#79a6d2;--pgbg:#0f1d2c}}
+.bg{fill:var(--bg)}
+text{fill:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px}
+.h1{font-size:18px;font-weight:600}.b{font-weight:600}.sm{font-size:11.5px}.xs{font-size:10.5px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.mono.sm{font-size:11px}.mono.xs{font-size:10px}
+.mut{fill:var(--mut)}
+.box{fill:var(--card);stroke:var(--line);stroke-width:1.2}
+.plain{fill:var(--bg);stroke:var(--line);stroke-width:1}
+.band{fill:var(--card)}
+.b-acc{fill:var(--accbg);stroke:var(--acc);stroke-width:1.4}
+.b-ok{fill:var(--okbg);stroke:var(--ok);stroke-width:1.4}
+.b-warn{fill:var(--warnbg);stroke:var(--warn);stroke-width:1.4}
+.b-err{fill:var(--errbg);stroke:var(--err);stroke-width:1.4}
+.b-dl{fill:var(--dlbg);stroke:var(--dl);stroke-width:1.4}
+.b-pg{fill:var(--pgbg);stroke:var(--pg);stroke-width:1.4}
+.f-acc{fill:var(--acc)}.f-ok{fill:var(--ok)}.f-warn{fill:var(--warn)}.f-err{fill:var(--err)}
+.f-dl{fill:var(--dl)}.f-pg{fill:var(--pg)}.f-mut{fill:var(--mut)}.f-line{fill:var(--line)}
+.ln{stroke:var(--mut);stroke-width:1.4;fill:none}
+.s-acc{stroke:var(--acc)}.s-ok{stroke:var(--ok)}.s-err{stroke:var(--err)}.s-dl{stroke:var(--dl)}
+.s-warn{stroke:var(--warn)}.s-pg{stroke:var(--pg)}
+.dash{stroke-dasharray:4 4}
+.hl{fill:none;stroke:var(--acc);stroke-width:2.4}
+.gx{transform-origin:0 0}
+@keyframes a1{0.00%{opacity:0;transform:translate(190px,125px)}0.36%{opacity:0;transform:translate(190px,125px)}2.14%{opacity:1;transform:translate(190px,125px)}2.41%{opacity:1;transform:translate(204px,125px)}3.26%{opacity:1;transform:translate(204px,80px)}12.97%{opacity:1;transform:translate(716px,80px)}15.64%{opacity:1;transform:translate(716px,221px)}17.86%{opacity:1;transform:translate(833px,221px)}19.64%{opacity:0;transform:translate(833px,221px)}100.00%{opacity:0;transform:translate(833px,221px)}}.a1{animation:a1 14s linear infinite}@keyframes a2{0.00%{opacity:0}17.86%{opacity:0}20.00%{opacity:1}21.43%{opacity:1}23.57%{opacity:0}100.00%{opacity:0}}.a2{animation:a2 14s linear infinite}@keyframes a3{0.00%{opacity:0;transform:translate(833px,221px)}19.64%{opacity:0;transform:translate(833px,221px)}21.43%{opacity:1;transform:translate(833px,221px)}23.15%{opacity:1;transform:translate(716px,221px)}25.23%{opacity:1;transform:translate(716px,80px)}32.78%{opacity:1;transform:translate(204px,80px)}35.71%{opacity:1;transform:translate(204px,279px)}40.00%{opacity:1;transform:translate(204px,279px)}41.79%{opacity:0;transform:translate(204px,279px)}100.00%{opacity:0;transform:translate(204px,279px)}}.a3{animation:a3 14s linear infinite}@keyframes a4{0.00%{opacity:0}21.43%{opacity:0}23.57%{opacity:1}52.86%{opacity:1}55.00%{opacity:0}100.00%{opacity:0}}.a4{animation:a4 14s linear infinite}@keyframes a5{0.00%{opacity:0;transform:translate(204px,279px)}39.64%{opacity:0;transform:translate(204px,279px)}41.43%{opacity:1;transform:translate(204px,279px)}43.78%{opacity:1;transform:translate(204px,80px)}49.81%{opacity:1;transform:translate(716px,80px)}51.48%{opacity:1;transform:translate(716px,221px)}52.86%{opacity:1;transform:translate(833px,221px)}54.64%{opacity:0;transform:translate(833px,221px)}100.00%{opacity:0;transform:translate(833px,221px)}}.a5{animation:a5 14s linear infinite}@keyframes a6{0.00%{opacity:0}52.86%{opacity:0}55.00%{opacity:1}56.43%{opacity:1}58.57%{opacity:0}100.00%{opacity:0}}.a6{animation:a6 14s linear infinite}@keyframes a7{0.00%{opacity:0}58.57%{opacity:0}60.71%{opacity:1}72.86%{opacity:1}75.00%{opacity:0}100.00%{opacity:0}}.a7{animation:a7 14s linear infinite}@keyframes a8{0.00%{opacity:0;transform:translate(204px,279px)}57.50%{opacity:0;transform:translate(204px,279px)}59.29%{opacity:1;transform:translate(204px,279px)}60.24%{opacity:1;transform:translate(204px,322px)}68.57%{opacity:1;transform:translate(580px,322px)}70.71%{opacity:1;transform:translate(580px,322px)}72.50%{opacity:0;transform:translate(580px,322px)}100.00%{opacity:0;transform:translate(580px,322px)}}.a8{animation:a8 14s linear infinite}@keyframes a9{0.00%{opacity:0;transform:translate(833px,221px)}69.64%{opacity:0;transform:translate(833px,221px)}71.43%{opacity:1;transform:translate(833px,221px)}73.75%{opacity:1;transform:translate(716px,221px)}76.25%{opacity:1;transform:translate(716px,347px)}78.57%{opacity:1;transform:translate(833px,347px)}80.36%{opacity:0;transform:translate(833px,347px)}100.00%{opacity:0;transform:translate(833px,347px)}}.a9{animation:a9 14s linear infinite}@keyframes a10{0.00%{opacity:0}78.57%{opacity:0}80.71%{opacity:1}85.71%{opacity:1}87.86%{opacity:0}100.00%{opacity:0}}.a10{animation:a10 14s linear infinite}@keyframes a11{0.00%{opacity:0;transform:translate(833px,347px)}83.93%{opacity:0;transform:translate(833px,347px)}85.71%{opacity:1;transform:translate(833px,347px)}87.57%{opacity:1;transform:translate(716px,347px)}89.57%{opacity:1;transform:translate(716px,221px)}91.43%{opacity:1;transform:translate(833px,221px)}93.21%{opacity:0;transform:translate(833px,221px)}100.00%{opacity:0;transform:translate(833px,221px)}}.a11{animation:a11 14s linear infinite}@keyframes a12{0.00%{opacity:0}91.43%{opacity:0}93.57%{opacity:1}97.14%{opacity:1}99.29%{opacity:0}100.00%{opacity:0}}.a12{animation:a12 14s linear infinite}@keyframes a13{0.00%{opacity:1}20.71%{opacity:1}22.50%{opacity:0}100.00%{opacity:0}}.a13{animation:a13 14s linear infinite}@keyframes a14{0.00%{opacity:0}22.50%{opacity:0}24.29%{opacity:1}39.29%{opacity:1}41.07%{opacity:0}100.00%{opacity:0}}.a14{animation:a14 14s linear infinite}@keyframes a15{0.00%{opacity:0}41.07%{opacity:0}42.86%{opacity:1}57.14%{opacity:1}58.93%{opacity:0}100.00%{opacity:0}}.a15{animation:a15 14s linear infinite}@keyframes a16{0.00%{opacity:0}58.93%{opacity:0}60.71%{opacity:1}82.86%{opacity:1}84.64%{opacity:0}100.00%{opacity:0}}.a16{animation:a16 14s linear infinite}@keyframes a17{0.00%{opacity:0}84.64%{opacity:0}86.43%{opacity:1}100.00%{opacity:1}100.00%{opacity:0}100.00%{opacity:0}}.a17{animation:a17 14s linear infinite}@keyframes a18{0.00%{opacity:1;transform:scaleX(0)}0.00%{opacity:1;transform:scaleX(0)}100.00%{opacity:1;transform:scaleX(1)}100.00%{opacity:1;transform:scaleX(1)}100.00%{opacity:0;transform:scaleX(1)}100.00%{opacity:0;transform:scaleX(1)}}.a18{animation:a18 14s linear infinite}</style>
+<rect class="bg" width="960" height="500"/>
+<text x="24" y="34" class="h1" text-anchor="start">How pgqs-taskqueue works</text>
+<text x="24" y="56" class="mut" text-anchor="start">go-asynctasklib's Queue runs the retry policy; pgtaskqueue keeps every task in PostgreSQL</text>
+<rect x="24" y="96" width="160" height="58" rx="8" class="box" />
+<text x="104" y="121" class="b" text-anchor="middle">Producer</text>
+<text x="104" y="141" class="mono sm mut" text-anchor="middle">queue.Enqueue(task)</text>
+<rect x="24" y="250" width="160" height="58" rx="8" class="box" />
+<text x="104" y="275" class="b" text-anchor="middle">Worker</text>
+<text x="104" y="295" class="sm mut" text-anchor="middle">Dequeue · Ack · Nack</text>
+<rect x="224" y="96" width="200" height="212" rx="8" class="b-acc" />
+<text x="324" y="122" class="b" text-anchor="middle">taskqueue.Queue</text>
+<text x="324" y="140" class="sm mut" text-anchor="middle">go-asynctasklib</text>
+<text x="244" y="176" class="sm" text-anchor="start">• retry / dead-letter policy</text>
+<text x="244" y="200" class="sm" text-anchor="start">• WithMaxAttempts(n)</text>
+<text x="244" y="224" class="sm" text-anchor="start">• WithVisibilityTimeout(d)</text>
+<text x="244" y="248" class="sm" text-anchor="start">• lease reaper (sweeps)</text>
+<text x="244" y="272" class="sm" text-anchor="start">• Redrive(ctx, id)</text>
+<rect x="470" y="96" width="220" height="92" rx="8" class="box" />
+<text x="580" y="121" class="b" text-anchor="middle">pgtaskqueue.Backend</text>
+<text x="580" y="145" class="mono xs" text-anchor="middle">Enqueue · Claim · Ack · Nack</text>
+<text x="580" y="164" class="mono xs" text-anchor="middle">ReapExpired · Len</text>
+<rect x="470" y="216" width="220" height="92" rx="8" class="box" />
+<text x="580" y="241" class="b" text-anchor="middle">pgtaskqueue.DeadLetter</text>
+<text x="580" y="265" class="mono xs" text-anchor="middle">Add · MoveLease · MovesFrom</text>
+<text x="580" y="284" class="mono xs" text-anchor="middle">List · Remove · Len</text>
+<text x="580" y="206" class="xs f-dl" text-anchor="middle">paired: same pool · schema · queue</text>
+<rect x="470" y="336" width="220" height="54" rx="8" class="box" />
+<text x="580" y="359" class="b sm" text-anchor="middle">pgtaskqueue.Registry</text>
+<text x="580" y="378" class="xs mut" text-anchor="middle">one Codec per type rebuilds tasks</text>
+<line x1="580" y1="336" x2="580" y2="310" class="ln dash" marker-end="url(#m-mut)"/>
+<path d="M690,363 H700 V142 H692" class="ln dash" marker-end="url(#m-mut)"/>
+<rect x="730" y="72" width="206" height="362" rx="8" class="b-pg" />
+<text x="833" y="96" class="b f-pg" text-anchor="middle">PostgreSQL</text>
+<text x="833" y="114" class="mono xs mut" text-anchor="middle">schema tenant_tasks</text>
+<rect x="744" y="128" width="178" height="112" rx="8" class="plain" />
+<text x="756" y="148" class="mono b" text-anchor="start">task_queues</text>
+<rect x="756" y="158" width="154" height="22" rx="4" class="box" />
+<text x="764" y="173" class="mono xs" text-anchor="start">task_queues_default</text>
+<rect x="756" y="184" width="154" height="22" rx="4" class="box" />
+<text x="764" y="199" class="mono xs" text-anchor="start">task_queues_q_email</text>
+<rect x="744" y="254" width="178" height="112" rx="8" class="plain" />
+<text x="756" y="274" class="mono b" text-anchor="start">dead_letters</text>
+<rect x="756" y="284" width="154" height="22" rx="4" class="box" />
+<text x="764" y="299" class="mono xs" text-anchor="start">dead_letters_default</text>
+<rect x="756" y="310" width="154" height="22" rx="4" class="box" />
+<text x="764" y="325" class="mono xs" text-anchor="start">dead_letters_q_email</text>
+<text x="833" y="396" class="mono xs" text-anchor="middle">add_queue_partition(queue)</text>
+<text x="833" y="414" class="xs mut" text-anchor="middle">installed by database.RollOut</text>
+<line x1="184" y1="125" x2="222" y2="125" class="ln" marker-end="url(#m-mut)"/>
+<line x1="224" y1="279" x2="186" y2="279" class="ln" marker-end="url(#m-mut)"/>
+<line x1="424" y1="142" x2="468" y2="142" class="ln" marker-end="url(#m-mut)"/>
+<line x1="424" y1="262" x2="468" y2="262" class="ln" marker-end="url(#m-mut)"/>
+<line x1="690" y1="150" x2="742" y2="172" class="ln" marker-end="url(#m-mut)"/>
+<line x1="690" y1="270" x2="742" y2="298" class="ln" marker-end="url(#m-mut)"/>
+<g class="a1"><rect x="-23.0" y="-11.0" width="46" height="22" rx="11.0" class="b-acc" /><text x="0" y="4" class="mono sm b" text-anchor="middle">#42</text></g>
+<g class="a2"><rect x="768.0" y="210.0" width="130" height="22" rx="11.0" class="b-acc" /><text x="833" y="225" class="mono sm b" text-anchor="middle">#42 · ready</text></g>
+<g class="a3"><rect x="-23.0" y="-11.0" width="46" height="22" rx="11.0" class="b-warn" /><text x="0" y="4" class="mono sm b" text-anchor="middle">#42</text></g>
+<g class="a4"><rect x="768.0" y="210.0" width="130" height="22" rx="11.0" class="b-warn" /><text x="833" y="225" class="mono sm b" text-anchor="middle">#42 · leased</text></g>
+<g class="a5"><rect x="-25.0" y="-11.0" width="50" height="22" rx="11.0" class="b-ok" /><text x="0" y="4" class="mono sm b" text-anchor="middle">Ack</text></g>
+<g class="a6"><text x="833" y="225" class="mono sm b f-ok" text-anchor="middle">DELETE ✓</text></g>
+<g class="a7"><rect x="768.0" y="210.0" width="130" height="22" rx="11.0" class="b-warn" /><text x="833" y="225" class="mono sm b" text-anchor="middle">#43 · leased</text></g>
+<g class="a8"><rect x="-27.0" y="-11.0" width="54" height="22" rx="11.0" class="b-err" /><text x="0" y="4" class="mono sm b" text-anchor="middle">Nack</text></g>
+<g class="a9"><rect x="-23.0" y="-11.0" width="46" height="22" rx="11.0" class="b-dl" /><text x="0" y="4" class="mono sm b" text-anchor="middle">#43</text></g>
+<g class="a10"><rect x="768.0" y="336.0" width="130" height="22" rx="11.0" class="b-dl" /><text x="833" y="351" class="mono sm b" text-anchor="middle">#43 · dead</text></g>
+<g class="a11"><rect x="-23.0" y="-11.0" width="46" height="22" rx="11.0" class="b-acc" /><text x="0" y="4" class="mono sm b" text-anchor="middle">#43</text></g>
+<g class="a12"><rect x="768.0" y="210.0" width="130" height="22" rx="11.0" class="b-acc" /><text x="833" y="225" class="mono sm b" text-anchor="middle">#43 · ready</text></g>
+<rect x="0" y="456" width="960" height="44" class="band"/>
+<line x1="0" y1="456" x2="960" y2="456" class="ln" style="stroke:var(--line)"/>
+<g class="a13"><circle cx="38" cy="478" r="11" class="f-acc"/><text x="38" y="482" class="b sm" style="fill:var(--bg)" text-anchor="middle">1</text><text x="58" y="482" class="" text-anchor="start">Enqueue → Backend INSERTs the task into task_queues; lease_token NULL means ready</text></g>
+<g class="a14"><circle cx="38" cy="478" r="11" class="f-acc"/><text x="38" y="482" class="b sm" style="fill:var(--bg)" text-anchor="middle">2</text><text x="58" y="482" class="" text-anchor="start">Claim → one UPDATE … FOR UPDATE SKIP LOCKED leases the next ready row to a worker</text></g>
+<g class="a15"><circle cx="38" cy="478" r="11" class="f-acc"/><text x="38" y="482" class="b sm" style="fill:var(--bg)" text-anchor="middle">3</text><text x="58" y="482" class="" text-anchor="start">Ack → DELETE the row while the lease is still live by the database clock</text></g>
+<g class="a16"><circle cx="38" cy="478" r="11" class="f-acc"/><text x="38" y="482" class="b sm" style="fill:var(--bg)" text-anchor="middle">4</text><text x="58" y="482" class="" text-anchor="start">Last attempt failed → DeadLetter.MoveLease moves the row into dead_letters in one statement</text></g>
+<g class="a17"><circle cx="38" cy="478" r="11" class="f-acc"/><text x="38" y="482" class="b sm" style="fill:var(--bg)" text-anchor="middle">5</text><text x="58" y="482" class="" text-anchor="start">queue.Redrive(ctx, id) → Enqueue the task again, then Remove it from dead_letters</text></g>
+<rect x="0" y="497" width="960" height="3" class="f-acc a18 gx"/>
+</svg>

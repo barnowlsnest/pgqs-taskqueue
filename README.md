@@ -5,6 +5,10 @@ PostgreSQL-backed durable task storage for
 
 Requires Go 1.27+ and PostgreSQL.
 
+## How it works
+
+![How pgqs-taskqueue works](assets/architecture.svg)
+
 ## Database migrations
 
 `RollOut` applies the embedded migrations and `RollDown` rolls them back. Both
@@ -19,6 +23,8 @@ if err := database.RollOut(ctx, migrateURL); err != nil {
 	return err
 }
 ```
+
+![Migrations and per-queue partitions](assets/migrations.svg)
 
 ### Per-queue partitions
 
@@ -58,6 +64,8 @@ claimed and dead-lettered tasks can be rebuilt from their stored bytes.
 Register every codec before workers start; the registry is not safe for
 concurrent use. Ids, seqs and priorities are stored as `bigint`, so values above
 `math.MaxInt64` are rejected on enqueue.
+
+![Registry, options and constructors](assets/setup.svg)
 
 ```go
 const schema = "tenant_tasks"
@@ -122,15 +130,21 @@ if err := claim.Task().Do(ctx); err != nil {
 return claim.Ack(ctx)
 ```
 
+![Task lifecycle in task_queues](assets/lifecycle.svg)
+
 Any number of backends, in any number of processes, may share a queue; claims
 use `FOR UPDATE SKIP LOCKED` and time-based leases, so no connection is held
 while a task runs. `queue.Redrive(ctx, id)` moves a dead-lettered task back
 onto the queue.
 
+![Concurrent claims and ordering](assets/claiming.svg)
+
 A claimed task whose type has no registered codec is not an error: its `Do`
 fails with `pgtaskqueue.ErrUnknownType`, so `Nack` retries or dead-letters it
 like any other failure, with the original type and payload kept. Expired leases
 are reaped in batches of up to 500 per sweep.
+
+![Tasks with no registered codec](assets/unknown-type.svg)
 
 ### Dead-lettering is atomic when the backend and store are paired
 
@@ -142,6 +156,8 @@ token and writes it to `dead_letters`. Only the holder of the current token can
 move a task: when two reapers settle the same lease the first moves it and the
 second finds nothing, and a stale reaper whose task has since been redriven
 finds nothing too. Both get `ErrLeaseNotFound`.
+
+![Dead-lettering: paired move vs Add fallback](assets/dead-letter.svg)
 
 Pairing is checked once in `taskqueue.New`, on the exact `*pgtaskqueue.Backend`
 value passed to `WithBackend`. Wrapping the backend (for example in an
@@ -160,7 +176,11 @@ Exhausted tasks are then never dead-lettered: they stay in the backend and the
 reaper retries them on every sweep. Use `taskqueue.NewMemoryDeadLetter` (or
 another store) with those backends.
 
+![Inspecting and redriving dead letters](assets/redrive.svg)
+
 ### Delivery is at least once
+
+![Lease expiry, the reaper and at-least-once delivery](assets/reaper.svg)
 
 `Ack` succeeds only while the lease is live by the database clock, checked at
 the moment the row is deleted, not when the statement started. A worker that

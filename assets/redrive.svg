@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560" role="img" aria-labelledby="title desc">
+<title id="title">Inspecting and redriving dead letters</title>
+<desc id="desc">List returns dead tasks oldest first, Len counts them, Redrive re-enqueues one and removes it, Remove deletes one.</desc>
+<defs><marker id="m-mut" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-mut"/></marker><marker id="m-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-acc"/></marker><marker id="m-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-ok"/></marker><marker id="m-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-err"/></marker><marker id="m-dl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-dl"/></marker><marker id="m-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-warn"/></marker><marker id="m-pg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-pg"/></marker></defs>
+<style>
+:root{--bg:#ffffff;--fg:#1f2328;--mut:#59636e;--line:#d0d7de;--card:#f6f8fa;
+--acc:#0969da;--accbg:#ddf4ff;--ok:#1a7f37;--okbg:#dafbe1;--warn:#9a6700;--warnbg:#fff8c5;
+--err:#cf222e;--errbg:#ffebe9;--dl:#8250df;--dlbg:#fbefff;--pg:#336791;--pgbg:#eef4fa}
+@media (prefers-color-scheme: dark){:root{--bg:#0d1117;--fg:#e6edf3;--mut:#9198a1;--line:#3d444d;--card:#151b23;
+--acc:#4493f8;--accbg:#0c2d4d;--ok:#3fb950;--okbg:#0f2d1a;--warn:#d29922;--warnbg:#2e2410;
+--err:#f85149;--errbg:#3a1416;--dl:#ab7df8;--dlbg:#25183f;--pg:#79a6d2;--pgbg:#0f1d2c}}
+.bg{fill:var(--bg)}
+text{fill:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px}
+.h1{font-size:18px;font-weight:600}.b{font-weight:600}.sm{font-size:11.5px}.xs{font-size:10.5px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.mono.sm{font-size:11px}.mono.xs{font-size:10px}
+.mut{fill:var(--mut)}
+.box{fill:var(--card);stroke:var(--line);stroke-width:1.2}
+.plain{fill:var(--bg);stroke:var(--line);stroke-width:1}
+.band{fill:var(--card)}
+.b-acc{fill:var(--accbg);stroke:var(--acc);stroke-width:1.4}
+.b-ok{fill:var(--okbg);stroke:var(--ok);stroke-width:1.4}
+.b-warn{fill:var(--warnbg);stroke:var(--warn);stroke-width:1.4}
+.b-err{fill:var(--errbg);stroke:var(--err);stroke-width:1.4}
+.b-dl{fill:var(--dlbg);stroke:var(--dl);stroke-width:1.4}
+.b-pg{fill:var(--pgbg);stroke:var(--pg);stroke-width:1.4}
+.f-acc{fill:var(--acc)}.f-ok{fill:var(--ok)}.f-warn{fill:var(--warn)}.f-err{fill:var(--err)}
+.f-dl{fill:var(--dl)}.f-pg{fill:var(--pg)}.f-mut{fill:var(--mut)}.f-line{fill:var(--line)}
+.ln{stroke:var(--mut);stroke-width:1.4;fill:none}
+.s-acc{stroke:var(--acc)}.s-ok{stroke:var(--ok)}.s-err{stroke:var(--err)}.s-dl{stroke:var(--dl)}
+.s-warn{stroke:var(--warn)}.s-pg{stroke:var(--pg)}
+.dash{stroke-dasharray:4 4}
+.hl{fill:none;stroke:var(--acc);stroke-width:2.4}
+.gx{transform-origin:0 0}
+@keyframes a1{0.00%{opacity:0}2.00%{opacity:0}4.00%{opacity:1}20.00%{opacity:1}22.00%{opacity:0}100.00%{opacity:0}}.a1{animation:a1 15s linear infinite}@keyframes a2{0.00%{opacity:0}20.00%{opacity:0}22.00%{opacity:1}32.00%{opacity:1}34.00%{opacity:0}100.00%{opacity:0}}.a2{animation:a2 15s linear infinite}@keyframes a3{0.00%{opacity:0}32.00%{opacity:0}34.00%{opacity:1}64.00%{opacity:1}66.00%{opacity:0}100.00%{opacity:0}}.a3{animation:a3 15s linear infinite}@keyframes a4{0.00%{opacity:0}64.00%{opacity:0}66.00%{opacity:1}80.00%{opacity:1}82.00%{opacity:0}100.00%{opacity:0}}.a4{animation:a4 15s linear infinite}@keyframes a5{0.00%{opacity:0}80.00%{opacity:0}82.00%{opacity:1}100.00%{opacity:1}100.00%{opacity:0}100.00%{opacity:0}}.a5{animation:a5 15s linear infinite}@keyframes a6{0.00%{opacity:1}57.33%{opacity:1}59.33%{opacity:0}100.00%{opacity:0}}.a6{animation:a6 15s linear infinite}@keyframes a7{0.00%{opacity:0}59.33%{opacity:0}61.33%{opacity:1}65.33%{opacity:1}67.33%{opacity:0}100.00%{opacity:0}}.a7{animation:a7 15s linear infinite}@keyframes a8{0.00%{opacity:1}73.33%{opacity:1}75.33%{opacity:0}100.00%{opacity:0}}.a8{animation:a8 15s linear infinite}@keyframes a9{0.00%{opacity:0}75.33%{opacity:0}77.33%{opacity:1}81.33%{opacity:1}83.33%{opacity:0}100.00%{opacity:0}}.a9{animation:a9 15s linear infinite}@keyframes a10{0.00%{opacity:0}4.00%{opacity:0}6.00%{opacity:1}20.00%{opacity:1}22.00%{opacity:0}100.00%{opacity:0}}.a10{animation:a10 15s linear infinite}@keyframes a11{0.00%{opacity:0}33.33%{opacity:0}35.33%{opacity:1}38.67%{opacity:1}40.67%{opacity:0}100.00%{opacity:0}}.a11{animation:a11 15s linear infinite}@keyframes a12{0.00%{opacity:0}6.67%{opacity:0}8.67%{opacity:1}20.00%{opacity:1}22.00%{opacity:0}100.00%{opacity:0}}.a12{animation:a12 15s linear infinite}@keyframes a13{0.00%{opacity:0}22.00%{opacity:0}24.00%{opacity:1}32.00%{opacity:1}34.00%{opacity:0}100.00%{opacity:0}}.a13{animation:a13 15s linear infinite}@keyframes a14{0.00%{opacity:0}40.00%{opacity:0}42.00%{opacity:1}64.00%{opacity:1}66.00%{opacity:0}100.00%{opacity:0}}.a14{animation:a14 15s linear infinite}@keyframes a15{0.00%{opacity:0}66.67%{opacity:0}68.67%{opacity:1}80.00%{opacity:1}82.00%{opacity:0}100.00%{opacity:0}}.a15{animation:a15 15s linear infinite}@keyframes a16{0.00%{opacity:0}82.00%{opacity:0}84.00%{opacity:1}97.33%{opacity:1}99.33%{opacity:0}100.00%{opacity:0}}.a16{animation:a16 15s linear infinite}@keyframes a17{0.00%{opacity:0;transform:translate(900px,125px)}38.33%{opacity:0;transform:translate(900px,125px)}40.00%{opacity:1;transform:translate(900px,125px)}40.71%{opacity:1;transform:translate(942px,125px)}44.91%{opacity:1;transform:translate(942px,372px)}48.00%{opacity:1;transform:translate(760px,372px)}49.67%{opacity:0;transform:translate(760px,372px)}100.00%{opacity:0;transform:translate(760px,372px)}}.a17{animation:a17 15s linear infinite}@keyframes a18{0.00%{opacity:0}48.00%{opacity:0}50.00%{opacity:1}97.33%{opacity:1}99.33%{opacity:0}100.00%{opacity:0}}.a18{animation:a18 15s linear infinite}@keyframes a19{0.00%{opacity:1}20.00%{opacity:1}21.67%{opacity:0}100.00%{opacity:0}}.a19{animation:a19 15s linear infinite}@keyframes a20{0.00%{opacity:0}21.67%{opacity:0}23.33%{opacity:1}32.00%{opacity:1}33.67%{opacity:0}100.00%{opacity:0}}.a20{animation:a20 15s linear infinite}@keyframes a21{0.00%{opacity:0}33.67%{opacity:0}35.33%{opacity:1}64.00%{opacity:1}65.67%{opacity:0}100.00%{opacity:0}}.a21{animation:a21 15s linear infinite}@keyframes a22{0.00%{opacity:0}65.67%{opacity:0}67.33%{opacity:1}80.00%{opacity:1}81.67%{opacity:0}100.00%{opacity:0}}.a22{animation:a22 15s linear infinite}@keyframes a23{0.00%{opacity:0}81.67%{opacity:0}83.33%{opacity:1}100.00%{opacity:1}100.00%{opacity:0}100.00%{opacity:0}}.a23{animation:a23 15s linear infinite}@keyframes a24{0.00%{opacity:1;transform:scaleX(0)}0.00%{opacity:1;transform:scaleX(0)}100.00%{opacity:1;transform:scaleX(1)}100.00%{opacity:1;transform:scaleX(1)}100.00%{opacity:0;transform:scaleX(1)}100.00%{opacity:0;transform:scaleX(1)}}.a24{animation:a24 15s linear infinite}</style>
+<rect class="bg" width="960" height="560"/>
+<text x="24" y="34" class="h1" text-anchor="start">Inspecting and redriving dead letters</text>
+<text x="24" y="56" class="mut" text-anchor="start">DeadLetter.List · Len · Remove · queue.Redrive</text>
+<rect x="24" y="80" width="300" height="46" rx="8" class="box" />
+<text x="36" y="99" class="mono sm" text-anchor="start">deadLetter.List(ctx, 2)</text>
+<text x="36" y="116" class="xs mut" text-anchor="start">oldest first · limit ≤ 0 returns all</text>
+<g class="a1"><rect x="24" y="80" width="300" height="46" rx="8" class="hl" /></g>
+<rect x="24" y="134" width="300" height="46" rx="8" class="box" />
+<text x="36" y="153" class="mono sm" text-anchor="start">deadLetter.Len(ctx)</text>
+<text x="36" y="170" class="xs mut" text-anchor="start">count for this queue</text>
+<g class="a2"><rect x="24" y="134" width="300" height="46" rx="8" class="hl" /></g>
+<rect x="24" y="188" width="300" height="46" rx="8" class="box" />
+<text x="36" y="207" class="mono sm" text-anchor="start">queue.Redrive(ctx, 43)</text>
+<text x="36" y="224" class="xs mut" text-anchor="start">List(0) → Backend.Enqueue → Remove(43)</text>
+<g class="a3"><rect x="24" y="188" width="300" height="46" rx="8" class="hl" /></g>
+<rect x="24" y="242" width="300" height="46" rx="8" class="box" />
+<text x="36" y="261" class="mono sm" text-anchor="start">deadLetter.Remove(ctx, 61)</text>
+<text x="36" y="278" class="xs mut" text-anchor="start">a missing id is not an error</text>
+<g class="a4"><rect x="24" y="242" width="300" height="46" rx="8" class="hl" /></g>
+<rect x="24" y="296" width="300" height="46" rx="8" class="box" />
+<text x="36" y="315" class="mono sm" text-anchor="start">deadLetter.Len(ctx)</text>
+<text x="36" y="332" class="xs mut" text-anchor="start">count for this queue</text>
+<g class="a5"><rect x="24" y="296" width="300" height="46" rx="8" class="hl" /></g>
+<text x="344" y="76" class="xs mut" text-anchor="start">tenant_tasks.dead_letters  (queue_name = 'emails')</text>
+<rect x="344" y="82" width="592" height="26" rx="4" class="box" />
+<text x="356" y="99" class="mono xs mut" text-anchor="start">id</text>
+<text x="400" y="99" class="mono xs mut" text-anchor="start">type</text>
+<text x="470" y="99" class="mono xs mut" text-anchor="start">reason</text>
+<text x="716" y="99" class="mono xs mut" text-anchor="start">attempts</text>
+<text x="800" y="99" class="mono xs mut" text-anchor="start">dead_at</text>
+<rect x="344" y="108" width="592" height="34" rx="0" class="plain" />
+<g class="a6"><text x="356" y="130" class="mono sm" text-anchor="start">43</text><text x="400" y="130" class="mono sm" text-anchor="start">email</text><text x="470" y="130" class="mono xs" text-anchor="start">smtp: 421 timeout</text><text x="716" y="130" class="mono sm" text-anchor="start">3</text><text x="800" y="130" class="mono sm" text-anchor="start">10:02:11</text></g>
+<g class="a7"><text x="640" y="130" class="mono sm b f-ok" text-anchor="middle">DELETE ✓</text></g>
+<rect x="344" y="142" width="592" height="34" rx="0" class="plain" />
+<text x="356" y="164" class="mono sm" text-anchor="start">57</text>
+<text x="400" y="164" class="mono sm" text-anchor="start">invoice</text>
+<text x="470" y="164" class="mono xs" text-anchor="start">pgtaskqueue: unknown task type</text>
+<text x="716" y="164" class="mono sm" text-anchor="start">3</text>
+<text x="800" y="164" class="mono sm" text-anchor="start">10:05:40</text>
+<rect x="344" y="176" width="592" height="34" rx="0" class="plain" />
+<g class="a8"><text x="356" y="198" class="mono sm" text-anchor="start">61</text><text x="400" y="198" class="mono sm" text-anchor="start">sms</text><text x="470" y="198" class="mono xs" text-anchor="start">provider rejected number</text><text x="716" y="198" class="mono sm" text-anchor="start">3</text><text x="800" y="198" class="mono sm" text-anchor="start">10:09:03</text></g>
+<g class="a9"><text x="640" y="198" class="mono sm b f-ok" text-anchor="middle">DELETE ✓</text></g>
+<g class="a10"><rect x="346" y="110" width="588" height="64" rx="4" class="hl" /></g>
+<g class="a11"><rect x="346" y="110" width="588" height="98" rx="4" class="hl" /></g>
+<rect x="344" y="224" width="592" height="86" rx="8" class="box" />
+<text x="356" y="242" class="xs mut" text-anchor="start">result</text>
+<g class="a12"><text x="356" y="262" class="mono xs" text-anchor="start">[]taskqueue.DeadTask{</text><text x="356" y="277" class="mono xs" text-anchor="start">  {Task: *emailTask(43), Reason: "smtp: 421 timeout", Attempts: 3, DeadAt: …},</text><text x="356" y="292" class="mono xs" text-anchor="start">  {Task: envelope(57, "invoice") /* no codec */, Reason: …, Attempts: 3, …}}</text></g>
+<g class="a13"><text x="640" y="276" class="h1" text-anchor="middle">3</text></g>
+<g class="a14"><text x="356" y="270" class="mono xs" text-anchor="start">Backend.Enqueue(task 43) → new ready row, attempt 0</text><text x="356" y="290" class="mono xs" text-anchor="start">DeadLetter.Remove(ctx, 43) → entry deleted</text></g>
+<g class="a15"><text x="356" y="276" class="mono xs" text-anchor="start">nil — Remove(ctx, 999) would also return nil</text></g>
+<g class="a16"><text x="640" y="276" class="h1" text-anchor="middle">1</text></g>
+<text x="344" y="336" class="xs mut" text-anchor="start">tenant_tasks.task_queues</text>
+<rect x="344" y="342" width="592" height="60" rx="8" class="plain" />
+<g class="a17"><rect x="-17.0" y="-11.0" width="34" height="22" rx="11.0" class="b-acc" /><text x="0" y="4" class="mono xs b" text-anchor="middle">#43</text></g>
+<g class="a18"><rect x="520.0" y="361.0" width="240" height="22" rx="11.0" class="b-acc" /><text x="640" y="376" class="mono xs b" text-anchor="middle">#43 · ready · attempt 0</text></g>
+<rect x="344" y="416" width="592" height="80" rx="8" class="box" />
+<text x="356" y="438" class="sm" text-anchor="start">List rebuilds tasks through the Registry. A row it cannot decode comes back as an</text>
+<text x="356" y="456" class="sm" text-anchor="start">envelope with the stored type and payload, so Redrive still re-enqueues the original</text>
+<text x="356" y="474" class="sm" text-anchor="start">bytes. Every query is scoped by queue_name.</text>
+<rect x="0" y="516" width="960" height="44" class="band"/>
+<line x1="0" y1="516" x2="960" y2="516" class="ln" style="stroke:var(--line)"/>
+<g class="a19"><circle cx="38" cy="538" r="11" class="f-acc"/><text x="38" y="542" class="b sm" style="fill:var(--bg)" text-anchor="middle">1</text><text x="58" y="542" class="" text-anchor="start">List returns DeadTask entries oldest first; reasons come back as plain errors with the text</text></g>
+<g class="a20"><circle cx="38" cy="538" r="11" class="f-acc"/><text x="38" y="542" class="b sm" style="fill:var(--bg)" text-anchor="middle">2</text><text x="58" y="542" class="" text-anchor="start">Len counts the dead tasks of this queue</text></g>
+<g class="a21"><circle cx="38" cy="538" r="11" class="f-acc"/><text x="38" y="542" class="b sm" style="fill:var(--bg)" text-anchor="middle">3</text><text x="58" y="542" class="" text-anchor="start">queue.Redrive(ctx, 43): find it with List, Enqueue it as a fresh row, then Remove the entry</text></g>
+<g class="a22"><circle cx="38" cy="538" r="11" class="f-acc"/><text x="38" y="542" class="b sm" style="fill:var(--bg)" text-anchor="middle">4</text><text x="58" y="542" class="" text-anchor="start">Remove deletes one entry by id; a missing id is not an error</text></g>
+<g class="a23"><circle cx="38" cy="538" r="11" class="f-acc"/><text x="38" y="542" class="b sm" style="fill:var(--bg)" text-anchor="middle">5</text><text x="58" y="542" class="" text-anchor="start">Queues sharing a schema never see each other's dead letters</text></g>
+<rect x="0" y="557" width="960" height="3" class="f-acc a24 gx"/>
+</svg>
