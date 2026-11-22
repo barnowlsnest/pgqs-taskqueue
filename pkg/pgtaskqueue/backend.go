@@ -161,23 +161,7 @@ func (b *Backend) Claim(ctx context.Context, visibility time.Duration) (taskqueu
 	}
 
 	token := uuid.NewString()
-	// A scalar subquery runs exactly once. An IN (...) semi-join may rescan
-	// it, and SKIP LOCKED would then lock and lease a second row.
-	next := postgres.SQL().From(b.table).
-		Select(colID).
-		Where(b.inQueue(), goqu.C(colLeaseToken).IsNull()).
-		Order(b.order...).
-		Limit(1).
-		ForUpdate(exp.SkipLocked)
-	sql, args, err := build("claim", postgres.SQL().Update(b.table).
-		Set(goqu.Record{
-			colLeaseToken:    token,
-			colLeaseDeadline: goqu.L("now() + make_interval(secs => ?::float8)", visibility.Seconds()),
-			colAttempt:       goqu.L(colAttempt + " + 1"),
-		}).
-		Where(b.inQueue(), goqu.C(colID).Eq(next)).
-		Returning(colID, colSeq, colPriority, colType, colPayload, colAttempt, colLeaseDeadline).
-		Prepared(true))
+	sql, args, err := b.claimSQL(token, visibility)
 	if err != nil {
 		return nil, err
 	}
@@ -201,6 +185,28 @@ func (b *Backend) Claim(ctx context.Context, visibility time.Duration) (taskqueu
 
 	task := decodeOrEnvelope(b.registry, id, seq, priority, typeName, payload)
 	return &lease{token: token, task: task, attempt: attempt, deadline: deadline}, nil
+}
+
+// claimSQL builds the claim statement leasing the next ready row to token.
+func (b *Backend) claimSQL(token string, visibility time.Duration) (sql string, args []any, err error) {
+	// A scalar subquery runs exactly once. An IN (...) semi-join may rescan
+	// it, and SKIP LOCKED would then lock and lease a second row. goqu's Eq
+	// turns a dataset into IN, so the = comparison is built explicitly.
+	next := postgres.SQL().From(b.table).
+		Select(colID).
+		Where(b.inQueue(), goqu.C(colLeaseToken).IsNull()).
+		Order(b.order...).
+		Limit(1).
+		ForUpdate(exp.SkipLocked)
+	return build("claim", postgres.SQL().Update(b.table).
+		Set(goqu.Record{
+			colLeaseToken:    token,
+			colLeaseDeadline: goqu.L("now() + make_interval(secs => ?::float8)", visibility.Seconds()),
+			colAttempt:       goqu.L(colAttempt + " + 1"),
+		}).
+		Where(b.inQueue(), exp.NewBooleanExpression(exp.EqOp, goqu.C(colID), next)).
+		Returning(colID, colSeq, colPriority, colType, colPayload, colAttempt, colLeaseDeadline).
+		Prepared(true))
 }
 
 // Ack permanently removes the leased task.

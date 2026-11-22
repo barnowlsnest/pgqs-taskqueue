@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -482,6 +483,46 @@ func (plainTask) Do(context.Context) error     { return nil }
 func (plainTask) ID() uint64                   { return 1 }
 func (plainTask) Seq() uint64                  { return 1 }
 func (plainTask) Priority() taskqueue.Priority { return taskqueue.PriorityNormal }
+
+// The claim must pick its row with a scalar subquery ("id" = (SELECT ...)).
+// An IN (...) semi-join may rescan the subquery, and SKIP LOCKED would then
+// lock and lease a second row that no caller receives.
+func (s *BackendSuite) TestClaimSQLUsesScalarSubquery() {
+	for _, mode := range []taskqueue.Mode{taskqueue.ModePriority, taskqueue.ModeFIFO} {
+		backend := s.newBackend(WithMode(mode))
+
+		sql, _, err := backend.claimSQL("token", testVisibility)
+
+		s.Require().NoError(err)
+		s.Contains(sql, `"id" = (SELECT "id" FROM`, "mode %d", mode)
+		s.NotContains(sql, " IN (", "mode %d", mode)
+		s.Contains(sql, "FOR UPDATE SKIP LOCKED", "mode %d", mode)
+
+		// Postgres must plan the subquery as an InitPlan, which it evaluates
+		// exactly once per statement. EXPLAIN without ANALYZE runs nothing.
+		_, args, err := backend.claimSQL("token", testVisibility)
+		s.Require().NoError(err)
+		s.Contains(s.explain(sql, args), "InitPlan", "mode %d", mode)
+	}
+}
+
+// explain returns the plan Postgres chooses for sql, one line per row.
+func (s *BackendSuite) explain(sql string, args []any) string {
+	s.T().Helper()
+
+	rows, err := s.pool.Query(s.ctx, "EXPLAIN "+sql, args...)
+	s.Require().NoError(err)
+	defer rows.Close()
+
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		s.Require().NoError(rows.Scan(&line))
+		plan.WriteString(line + "\n")
+	}
+	s.Require().NoError(rows.Err())
+	return plan.String()
+}
 
 func (s *BackendSuite) TestConcurrentClaimersNeverShareATask() {
 	const (
