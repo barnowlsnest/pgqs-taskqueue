@@ -83,8 +83,11 @@ func (d *DeadLetter) inQueue() exp.BooleanExpression {
 // is stored as the empty string. Attempts is copied from the task's row in the
 // backend table, which Add locks and rewrites unchanged in the same
 // statement so that a concurrent late Ack fails (see addSQL). When no such row
-// exists (it was already acked or dead-lettered by another settler) Add writes
-// nothing and returns nil.
+// exists Add writes nothing and returns taskqueue.ErrLeaseNotFound, like
+// MoveLease. The row may have been acked or dead-lettered by another settler,
+// or the task may live in a different store; Add cannot tell which. Returning
+// an error stops taskqueue.Queue from dropping the task from its backend, so a
+// task kept in a store this DeadLetter cannot see is retried rather than lost.
 //
 // taskqueue.Queue calls Add only when this DeadLetter is not paired with its
 // Backend (see MovesFrom); paired queues dead-letter through MoveLease. Add
@@ -110,8 +113,12 @@ func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error)
 		return err
 	}
 
-	if _, err := d.pool.Exec(ctx, sql, args...); err != nil {
+	tag, err := d.pool.Exec(ctx, sql, args...)
+	if err != nil {
 		return fmt.Errorf("pgtaskqueue: dead-letter add: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return taskqueue.ErrLeaseNotFound
 	}
 	return nil
 }
@@ -121,7 +128,8 @@ func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error)
 //
 // Inserting only while the task row exists makes the row the arbiter between
 // concurrent settlers: taskqueue.Queue adds to the DLQ before dropping the
-// row, so a late second reaper finds no row and writes nothing.
+// row, so a late second reaper finds no row, writes nothing and gets
+// ErrLeaseNotFound.
 //
 // The CTE rewrites the row unchanged (an UPDATE, not SELECT ... FOR UPDATE)
 // so that it creates a new row version. A worker's Ack that is already waiting

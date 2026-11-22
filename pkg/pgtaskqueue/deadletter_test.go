@@ -257,13 +257,14 @@ func (s *DeadLetterSuite) TestListReturnsOldestFirst() {
 	s.Equal(uint64(2), limited[1].Task.ID())
 }
 
-// Without a task row (already acked, or dead-lettered by another settler)
-// Add must write nothing and still succeed.
-func (s *DeadLetterSuite) TestAddWithoutTaskRowIsNoop() {
+// Without a task row (already acked, dead-lettered by another settler, or kept
+// in another store) Add must write nothing and report ErrLeaseNotFound, so the
+// queue does not drop the task from its backend.
+func (s *DeadLetterSuite) TestAddWithoutTaskRowReportsLeaseNotFound() {
 	ctx := s.base.ctx
 	dlq := s.newDeadLetter()
 
-	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, ""), errors.New("boom")))
+	s.ErrorIs(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, ""), errors.New("boom")), taskqueue.ErrLeaseNotFound)
 
 	n, err := dlq.Len(ctx)
 	s.Require().NoError(err)
@@ -293,7 +294,7 @@ func (s *DeadLetterSuite) TestLateSecondSettlerKeepsFirstEntry() {
 
 	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "first"), errors.New("first")))
 	s.dropTaskRow(s.base.queueName, 1)
-	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "late"), errors.New("late")))
+	s.ErrorIs(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "late"), errors.New("late")), taskqueue.ErrLeaseNotFound)
 
 	listed, err := dlq.List(ctx, 0)
 	s.Require().NoError(err)

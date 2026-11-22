@@ -148,9 +148,17 @@ value passed to `WithBackend`. Wrapping the backend (for example in an
 instrumentation decorator), or building the two on separate pools to the same
 database, turns pairing off without any error. The queue then falls back to
 `DeadLetter.Add` followed by `Backend.Nack`. `Add` writes only while the task
-row exists, so a late second reaper writes nothing, but it matches the row by id
-rather than by token: a stale reaper whose task was redriven in the meantime
-could still dead-letter it.
+row exists, so a late second reaper writes nothing and gets `ErrLeaseNotFound`,
+but it matches the row by id rather than by token: a stale reaper whose task was
+redriven in the meantime could still dead-letter it.
+
+`DeadLetter` only works with a `Backend` that stores tasks in the same
+`task_queues` table, meaning the same database, schema and queue name. With any
+other backend, such as `taskqueue.NewMemoryBackend` or a `Backend` on a different
+schema or queue name, `Add` finds no task row and returns `ErrLeaseNotFound`.
+Exhausted tasks are then never dead-lettered: they stay in the backend and the
+reaper retries them on every sweep. Use `taskqueue.NewMemoryDeadLetter` (or
+another store) with those backends.
 
 ### Delivery is at least once
 
