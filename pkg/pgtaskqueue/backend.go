@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"time"
 
@@ -16,7 +15,7 @@ import (
 )
 
 const (
-	tasksTable          = "taskqueue_tasks"
+	tasksTable          = "task_queues"
 	pgUniqueViolation   = "23505"
 	orderPriorityClause = "priority DESC, seq ASC"
 	orderFIFOClause     = "seq ASC"
@@ -49,7 +48,7 @@ type Backend struct {
 
 var _ taskqueue.Backend = (*Backend)(nil)
 
-// NewBackend creates a Backend storing tasks in schema.taskqueue_tasks. The
+// NewBackend creates a Backend storing tasks in schema.task_queues. The
 // schema is required and must already be migrated (see database.RollOut).
 func NewBackend(pool *postgres.DBPool, schema string, opts ...Option) (*Backend, error) {
 	if schema == "" {
@@ -109,7 +108,7 @@ func NewBackend(pool *postgres.DBPool, schema string, opts ...Option) (*Backend,
 // Enqueue stores task as ready to claim. The task must implement DurableTask.
 // Enqueueing an id that already exists in the queue returns an error wrapping
 // the PostgreSQL unique violation. Ids, seqs and priorities above
-// math.MaxInt64 are rejected because they are stored as bigint.
+// math.MaxInt64 are rejected by pgx because they are stored as bigint.
 func (b *Backend) Enqueue(ctx context.Context, task taskqueue.Task) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -122,24 +121,12 @@ func (b *Backend) Enqueue(ctx context.Context, task taskqueue.Task) error {
 		return fmt.Errorf("%w: %T", ErrNotDurable, task)
 	}
 
-	id, err := toInt64(durable.ID())
-	if err != nil {
-		return fmt.Errorf("pgtaskqueue: task id: %w", err)
-	}
-	seq, err := toInt64(durable.Seq())
-	if err != nil {
-		return fmt.Errorf("pgtaskqueue: task seq: %w", err)
-	}
-	priority, err := toInt64(uint64(durable.Priority()))
-	if err != nil {
-		return fmt.Errorf("pgtaskqueue: task priority: %w", err)
-	}
 	payload := durable.Payload()
 	if payload == nil {
 		payload = []byte{} // payload is NOT NULL; nil would encode as NULL
 	}
 
-	_, err = b.pool.Exec(ctx, b.enqueueSQL, b.queue, id, seq, priority, durable.Type(), payload)
+	_, err := b.pool.Exec(ctx, b.enqueueSQL, b.queue, durable.ID(), durable.Seq(), durable.Priority(), durable.Type(), payload)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation {
@@ -270,13 +257,6 @@ func (b *Backend) Len(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("pgtaskqueue: len: %w", err)
 	}
 	return count, nil
-}
-
-func toInt64(v uint64) (int64, error) {
-	if v > math.MaxInt64 {
-		return 0, fmt.Errorf("value %d overflows bigint", v)
-	}
-	return int64(v), nil
 }
 
 // lease is the PostgreSQL-backed taskqueue.Lease.

@@ -75,7 +75,7 @@ Future shape (out of scope here): a service uses `pgqs-tenants` to create/select
 Therefore:
 
 - `database.RollOut(ctx, dbURL, targetSchema)` / `RollDown(...)` must apply embedded migrations into `targetSchema` (via harness `mgr.Config.TargetSchema` / `search_path`, same pattern tenants use for per-tenant DDL).
-- `NewBackend` / `NewDeadLetter` take `schema` (required) and qualify all table references (`schema.taskqueue_tasks`, etc.). Do not rely on the pool’s ambient `search_path` alone.
+- `NewBackend` / `NewDeadLetter` take `schema` (required) and qualify all table references (`schema.task_queues`, etc.). Do not rely on the pool’s ambient `search_path` alone.
 - `queue_name` still scopes logical queues **within** a schema; tenant isolation is the schema, not `queue_name`.
 
 ### Durable task contract
@@ -112,7 +112,7 @@ type Registry struct { /* type name → Codec */ }
 
 Single logical queue name per `Backend` / `DeadLetter` instance (constructor arg). Shared tables, scoped by `queue_name`.
 
-**`taskqueue_tasks`**
+**`task_queues`**
 
 | Column | Role |
 | --- | --- |

@@ -1,2 +1,2 @@
 DROP TABLE IF EXISTS taskqueue_dead_letters;
-DROP TABLE IF EXISTS taskqueue_tasks;
+DROP TABLE IF EXISTS task_queues;

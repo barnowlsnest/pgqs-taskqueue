@@ -107,7 +107,7 @@ func (s *BackendSuite) leasedRows(schema, queue string) int {
 
 	var count int
 	query := fmt.Sprintf(
-		`SELECT count(*) FROM %q.taskqueue_tasks WHERE queue_name = $1 AND lease_token IS NOT NULL`,
+		`SELECT count(*) FROM %q.task_queues WHERE queue_name = $1 AND lease_token IS NOT NULL`,
 		schema,
 	)
 	s.Require().NoError(s.pool.QueryRow(s.ctx, query, queue).Scan(&count))

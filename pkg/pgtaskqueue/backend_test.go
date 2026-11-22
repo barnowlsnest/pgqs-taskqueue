@@ -211,9 +211,7 @@ func (s *BackendSuite) TestEnqueueRejectsValuesAboveBigint() {
 		"seq": {id: 1, seq: huge, typeName: testType},
 	} {
 		s.Run(name, func() {
-			err := backend.Enqueue(s.ctx, task)
-			s.Require().Error(err)
-			s.Contains(err.Error(), "overflows bigint")
+			s.Error(backend.Enqueue(s.ctx, task))
 		})
 	}
 	n, err := backend.Len(s.ctx)

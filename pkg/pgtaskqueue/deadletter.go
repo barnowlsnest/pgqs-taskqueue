@@ -87,7 +87,7 @@ func NewDeadLetter(pool *postgres.DBPool, schema string, opts ...Option) (*DeadL
 // the same id in the queue. The task must implement DurableTask. A nil reason
 // is stored as the empty string. Attempts is copied from the task's row in the
 // backend table; it is 0 when no such row exists (e.g. Add called directly).
-// Ids, seqs and priorities above math.MaxInt64 are rejected (bigint storage).
+// Ids, seqs and priorities above math.MaxInt64 are rejected by pgx (bigint storage).
 func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -100,18 +100,6 @@ func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error)
 		return fmt.Errorf("%w: %T", ErrNotDurable, task)
 	}
 
-	id, err := toInt64(durable.ID())
-	if err != nil {
-		return fmt.Errorf("pgtaskqueue: task id: %w", err)
-	}
-	seq, err := toInt64(durable.Seq())
-	if err != nil {
-		return fmt.Errorf("pgtaskqueue: task seq: %w", err)
-	}
-	priority, err := toInt64(uint64(durable.Priority()))
-	if err != nil {
-		return fmt.Errorf("pgtaskqueue: task priority: %w", err)
-	}
 	payload := durable.Payload()
 	if payload == nil {
 		payload = []byte{} // payload is NOT NULL; nil would encode as NULL
@@ -121,7 +109,7 @@ func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error)
 		text = reason.Error()
 	}
 
-	_, err = d.pool.Exec(ctx, d.addSQL, d.queue, id, seq, priority, durable.Type(), payload, text)
+	_, err := d.pool.Exec(ctx, d.addSQL, d.queue, durable.ID(), durable.Seq(), durable.Priority(), durable.Type(), payload, text)
 	if err != nil {
 		return fmt.Errorf("pgtaskqueue: dead-letter add: %w", err)
 	}
@@ -183,11 +171,7 @@ func (d *DeadLetter) Remove(ctx context.Context, id uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	key, err := toInt64(id)
-	if err != nil {
-		return fmt.Errorf("pgtaskqueue: task id: %w", err)
-	}
-	if _, err := d.pool.Exec(ctx, d.removeSQL, d.queue, key); err != nil {
+	if _, err := d.pool.Exec(ctx, d.removeSQL, d.queue, id); err != nil {
 		return fmt.Errorf("pgtaskqueue: dead-letter remove: %w", err)
 	}
 	return nil

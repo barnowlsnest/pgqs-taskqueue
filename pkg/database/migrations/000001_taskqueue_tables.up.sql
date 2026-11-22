@@ -1,4 +1,4 @@
-CREATE TABLE taskqueue_tasks (
+CREATE TABLE task_queues (
     queue_name text NOT NULL,
     id bigint NOT NULL,
     seq bigint NOT NULL,
@@ -12,20 +12,20 @@ CREATE TABLE taskqueue_tasks (
     PRIMARY KEY (queue_name, id)
 );
 
-CREATE INDEX taskqueue_tasks_ready_priority_idx
-    ON taskqueue_tasks (queue_name, priority DESC, seq ASC)
+CREATE INDEX task_queues_ready_priority_idx
+    ON task_queues (queue_name, priority DESC, seq ASC)
     WHERE lease_token IS NULL;
 
-CREATE INDEX taskqueue_tasks_ready_fifo_idx
-    ON taskqueue_tasks (queue_name, seq ASC)
+CREATE INDEX task_queues_ready_fifo_idx
+    ON task_queues (queue_name, seq ASC)
     WHERE lease_token IS NULL;
 
-CREATE INDEX taskqueue_tasks_lease_token_idx
-    ON taskqueue_tasks (lease_token)
+CREATE INDEX task_queues_lease_token_idx
+    ON task_queues (lease_token)
     WHERE lease_token IS NOT NULL;
 
-CREATE INDEX taskqueue_tasks_reap_idx
-    ON taskqueue_tasks (queue_name, lease_deadline)
+CREATE INDEX task_queues_reap_idx
+    ON task_queues (queue_name, lease_deadline)
     WHERE lease_token IS NOT NULL;
 
 CREATE TABLE taskqueue_dead_letters (

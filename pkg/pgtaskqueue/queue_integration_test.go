@@ -79,7 +79,7 @@ func (s *QueueIntegrationSuite) taskRows() int {
 	s.T().Helper()
 
 	var count int
-	query := fmt.Sprintf(`SELECT count(*) FROM %q.taskqueue_tasks WHERE queue_name = $1`, testSchema)
+	query := fmt.Sprintf(`SELECT count(*) FROM %q.task_queues WHERE queue_name = $1`, testSchema)
 	s.Require().NoError(s.base.pool.QueryRow(s.base.ctx, query, s.base.queueName).Scan(&count))
 	return count
 }
