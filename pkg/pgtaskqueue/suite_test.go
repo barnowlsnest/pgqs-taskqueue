@@ -3,12 +3,14 @@ package pgtaskqueue
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
 	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/suite"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -55,12 +57,12 @@ func (s *BackendSuite) SetupSuite() {
 	s.Require().NoError(err)
 	s.connStr = connStr
 
-	s.Require().NoError(database.RollOut(s.ctx, connStr, testSchema))
-
 	pool, err := pgxpool.New(s.ctx, connStr)
 	s.Require().NoError(err)
 	s.pool = pool
 	s.Require().NoError(pool.Ping(s.ctx))
+
+	s.Require().NoError(s.rollOut(testSchema))
 
 	s.registry = NewRegistry()
 	s.Require().NoError(s.registry.Register(bytesCodec{typeName: testType}))
@@ -112,4 +114,23 @@ func (s *BackendSuite) leasedRows(schema, queue string) int {
 	)
 	s.Require().NoError(s.pool.QueryRow(s.ctx, query, queue).Scan(&count))
 	return count
+}
+
+// rollOut creates schema, since database.RollOut leaves that to the caller, and
+// migrates into it through the URL's search_path, quoted so mixed-case names
+// are not folded.
+func (s *BackendSuite) rollOut(schema string) error {
+	if _, err := s.pool.Exec(s.ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{schema}.Sanitize()); err != nil {
+		return err
+	}
+
+	u, err := url.Parse(s.connStr)
+	if err != nil {
+		return err
+	}
+	q := u.Query()
+	q.Set("search_path", pgx.Identifier{schema}.Sanitize())
+	u.RawQuery = q.Encode()
+
+	return database.RollOut(s.ctx, u.String())
 }

@@ -9,8 +9,6 @@ import (
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
 	"github.com/jackc/pgx/v5/pgconn"
-
-	"github.com/barnowlsnest/pgqs-taskqueue/pkg/database"
 )
 
 var _ taskqueue.Backend = (*Backend)(nil)
@@ -389,7 +387,7 @@ func (s *BackendSuite) TestCanceledContext() {
 
 func (s *BackendSuite) TestSchemaIsolation() {
 	const otherSchema = "tq_backend_other"
-	s.Require().NoError(database.RollOut(s.ctx, s.connStr, otherSchema))
+	s.Require().NoError(s.rollOut(otherSchema))
 
 	a := s.newBackend()
 	b, err := NewBackend(s.pool, otherSchema, WithQueueName(s.queueName), WithRegistry(s.registry))
@@ -412,7 +410,7 @@ func (s *BackendSuite) TestSchemaIsolation() {
 // queries, or the two would target different schemas.
 func (s *BackendSuite) TestMixedCaseSchema() {
 	const mixedSchema = "TqBackend_Mixed"
-	s.Require().NoError(database.RollOut(s.ctx, s.connStr, mixedSchema))
+	s.Require().NoError(s.rollOut(mixedSchema))
 
 	backend, err := NewBackend(s.pool, mixedSchema, WithQueueName(s.queueName), WithRegistry(s.registry))
 	s.Require().NoError(err)
@@ -463,9 +461,7 @@ func (s *BackendSuite) TestConcurrentClaimersNeverShareATask() {
 	)
 	for range claimers {
 		backend := s.newBackend() // independent Backend, as another process would have
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
 				lease, err := backend.Claim(s.ctx, testVisibility)
 				if errors.Is(err, taskqueue.ErrQueueEmpty) {
@@ -478,7 +474,7 @@ func (s *BackendSuite) TestConcurrentClaimersNeverShareATask() {
 				claimed[lease.Task().ID()]++
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

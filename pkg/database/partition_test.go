@@ -16,6 +16,7 @@ func (s *DatabaseSuite) partitionOf(schema, table, queue string) string {
 }
 
 func (s *DatabaseSuite) insertTask(schema, queue string) error {
+	s.T().Helper()
 	query := fmt.Sprintf(`INSERT INTO %q.task_queues (queue_name, id, seq, priority, type, payload)
 		VALUES ($1, 1, 1, 0, 't', ''::bytea)`, schema)
 	_, err := s.pool.Exec(s.ctx, query, queue)
@@ -23,6 +24,7 @@ func (s *DatabaseSuite) insertTask(schema, queue string) error {
 }
 
 func (s *DatabaseSuite) insertDeadLetter(schema, queue string) error {
+	s.T().Helper()
 	query := fmt.Sprintf(`INSERT INTO %q.dead_letters (queue_name, id, seq, priority, type, payload, reason)
 		VALUES ($1, 1, 1, 0, 't', ''::bytea, 'boom')`, schema)
 	_, err := s.pool.Exec(s.ctx, query, queue)
@@ -31,7 +33,7 @@ func (s *DatabaseSuite) insertDeadLetter(schema, queue string) error {
 
 func (s *DatabaseSuite) TestAddQueuePartitionRoutesRows() {
 	const schema = "tq_partition_routes"
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
 
 	s.Require().NoError(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
 	s.True(s.tableExists(schema, "task_queues_q_email"))
@@ -52,7 +54,7 @@ func (s *DatabaseSuite) TestAddQueuePartitionRoutesRows() {
 // the catch-all default partition.
 func (s *DatabaseSuite) TestAddQueuePartitionForQueueNamedDefault() {
 	const schema = "tq_partition_default"
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
 
 	s.Require().NoError(AddQueuePartition(s.ctx, s.connStr, schema, "default"))
 
@@ -62,7 +64,7 @@ func (s *DatabaseSuite) TestAddQueuePartitionForQueueNamedDefault() {
 
 func (s *DatabaseSuite) TestAddQueuePartitionMixedCaseSchemaAndQueue() {
 	const schema = "TqPartition_Mixed"
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
 
 	s.Require().NoError(AddQueuePartition(s.ctx, s.connStr, schema, "Email's"))
 
@@ -73,7 +75,7 @@ func (s *DatabaseSuite) TestAddQueuePartitionMixedCaseSchemaAndQueue() {
 
 func (s *DatabaseSuite) TestAddQueuePartitionTwiceFails() {
 	const schema = "tq_partition_twice"
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
 
 	s.Require().NoError(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
 	s.Error(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
@@ -83,7 +85,7 @@ func (s *DatabaseSuite) TestAddQueuePartitionTwiceFails() {
 // must leave neither partition behind.
 func (s *DatabaseSuite) TestAddQueuePartitionFailsWhenDefaultHoldsRows() {
 	const schema = "tq_partition_used"
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
 	s.Require().NoError(s.insertDeadLetter(schema, "email"))
 
 	s.Error(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
@@ -94,7 +96,7 @@ func (s *DatabaseSuite) TestAddQueuePartitionFailsWhenDefaultHoldsRows() {
 
 func (s *DatabaseSuite) TestAddQueuePartitionNameLength() {
 	const schema = "tq_partition_length"
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
 
 	longest := strings.Repeat("a", 63-len("dead_letters_q_"))
 	s.Require().NoError(AddQueuePartition(s.ctx, s.connStr, schema, longest))
@@ -112,10 +114,10 @@ func (s *DatabaseSuite) TestAddQueuePartitionRejectsEmptyArgs() {
 
 func (s *DatabaseSuite) TestRollDownDropsPartitions() {
 	const schema = "tq_partition_down"
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
 	s.Require().NoError(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
 
-	s.Require().NoError(RollDown(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollDown(schema))
 
 	for _, table := range []string{"task_queues_q_email", "dead_letters_q_email", "task_queues_default", "dead_letters_default"} {
 		s.False(s.tableExists(schema, table))
@@ -123,6 +125,6 @@ func (s *DatabaseSuite) TestRollDownDropsPartitions() {
 
 	// The function must be dropped too, or rolling out again would fail on it.
 	s.Error(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
 	s.Require().NoError(AddQueuePartition(s.ctx, s.connStr, schema, "email"))
 }

@@ -99,6 +99,7 @@ func (s *DatabaseSuite) TestRollOutAndDownKeepMixedCaseSchema() {
 // rollOut creates schema, since RollOut leaves that to the caller, and migrates
 // into it through the URL's search_path.
 func (s *DatabaseSuite) rollOut(schema string) error {
+	s.T().Helper()
 	if _, err := s.pool.Exec(s.ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{schema}.Sanitize()); err != nil {
 		return err
 	}
@@ -107,11 +108,13 @@ func (s *DatabaseSuite) rollOut(schema string) error {
 }
 
 func (s *DatabaseSuite) rollDown(schema string) error {
+	s.T().Helper()
 	return RollDown(s.ctx, s.schemaURL(schema))
 }
 
 // schemaURL quotes schema in search_path so mixed-case names are not folded.
 func (s *DatabaseSuite) schemaURL(schema string) string {
+	s.T().Helper()
 	u, err := url.Parse(s.connStr)
 	s.Require().NoError(err)
 	q := u.Query()
@@ -122,6 +125,7 @@ func (s *DatabaseSuite) schemaURL(schema string) string {
 }
 
 func (s *DatabaseSuite) tableExists(schema, table string) bool {
+	s.T().Helper()
 	var exists bool
 	err := s.pool.QueryRow(s.ctx,
 		"SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $1 AND table_name = $2)",
