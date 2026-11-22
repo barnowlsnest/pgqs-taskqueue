@@ -1,2 +1,3 @@
-DROP TABLE IF EXISTS taskqueue_dead_letters;
+DROP FUNCTION IF EXISTS add_queue_partition(text);
+DROP TABLE IF EXISTS dead_letters;
 DROP TABLE IF EXISTS task_queues;

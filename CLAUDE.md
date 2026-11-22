@@ -22,8 +22,9 @@ task update   # go mod tidy with GOPRIVATE set for github.com/barnowlsnest/*
 
 This is a library with no `main` package:
 
-- `pkg/database` embeds migrations and exposes schema-targeted `RollOut` and
-  `RollDown`.
+- `pkg/database` embeds migrations and exposes schema-targeted `RollOut`,
+  `RollDown`, and `AddQueuePartition` (both tables are list-partitioned by
+  queue name with default partitions).
 - `pkg/pgtaskqueue` implements durable taskqueue backend and dead-letter
   storage.
 

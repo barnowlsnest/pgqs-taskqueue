@@ -112,6 +112,8 @@ type Registry struct { /* type name → Codec */ }
 
 Single logical queue name per `Backend` / `DeadLetter` instance (constructor arg). Shared tables, scoped by `queue_name`.
 
+Both tables are `PARTITION BY LIST (queue_name)` with catch-all `task_queues_default` / `dead_letters_default` partitions. `database.AddQueuePartition(ctx, dbURL, schema, queue)` calls the migration-defined SQL function `<schema>.add_queue_partition(queue)` (search_path pinned to the schema), which creates `task_queues_q_<queue>` and `dead_letters_q_<queue>` in one transaction for queue isolation (separate vacuum, bloat, index size). It errors when the partition name would exceed 63 bytes, when the partitions already exist, or when the default partition already holds rows for the queue. Runtime queries are unchanged; every one filters on `queue_name`, so Postgres prunes to one partition.
+
 **`task_queues`**
 
 | Column | Role |
@@ -137,7 +139,7 @@ Nack drop: delete by token.
 
 Primary key / uniqueness: builder choice — recommend `(queue_name, id)` unique for enqueue idempotency discussion; if duplicate id enqueue is an error, document it.
 
-**`taskqueue_dead_letters`**
+**`dead_letters`**
 
 | Column | Role |
 | --- | --- |

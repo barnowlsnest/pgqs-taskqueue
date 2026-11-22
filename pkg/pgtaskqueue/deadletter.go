@@ -11,10 +11,10 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const deadLettersTable = "taskqueue_dead_letters"
+const deadLettersTable = "dead_letters"
 
 // DeadLetter is a PostgreSQL implementation of taskqueue.DeadLetter storing
-// rows in schema.taskqueue_dead_letters, scoped by queue name. Reasons are
+// rows in schema.dead_letters, scoped by queue name. Reasons are
 // persisted as text, so listed reasons are plain errors carrying the original
 // message rather than the original error values.
 type DeadLetter struct {
@@ -31,7 +31,7 @@ type DeadLetter struct {
 var _ taskqueue.DeadLetter = (*DeadLetter)(nil)
 
 // NewDeadLetter creates a DeadLetter storing tasks in
-// schema.taskqueue_dead_letters. The schema is required and must already be
+// schema.dead_letters. The schema is required and must already be
 // migrated (see database.RollOut). It shares WithQueueName and WithRegistry
 // with NewBackend; WithMode is accepted but ignored.
 func NewDeadLetter(pool *postgres.DBPool, schema string, opts ...Option) (*DeadLetter, error) {

@@ -72,14 +72,15 @@ pgqs-taskqueue/
 - Produces:
   - `func RollOut(ctx context.Context, dbURL, targetSchema string) error`
   - `func RollDown(ctx context.Context, dbURL, targetSchema string) error`
-  - Tables in `targetSchema`: `task_queues`, `taskqueue_dead_letters` (columns per spec)
+  - Tables in `targetSchema`: `task_queues`, `dead_letters` (columns per spec)
 
 **Migration shape (up):**
 - `task_queues`: `queue_name text not null`, `id bigint not null`, `seq bigint not null`, `priority bigint not null`, `type text not null`, `payload bytea not null`, `attempt int not null default 0`, `lease_token text null`, `lease_deadline timestamptz null`, `created_at timestamptz not null default now()`, `primary key (queue_name, id)`
 - Ready partial index for claim: `(queue_name, priority desc, seq asc)` where `lease_token is null` (and a FIFO-friendly `(queue_name, seq asc) where lease_token is null`)
 - Lease lookup index on `lease_token` where not null
 - Reap index on `(queue_name, lease_deadline)` where `lease_token is not null`
-- `taskqueue_dead_letters`: `queue_name`, `id`, `seq`, `priority`, `type`, `payload`, `reason text not null`, `attempts int not null default 0`, `dead_at timestamptz not null default now()`, `primary key (queue_name, id)`
+- `dead_letters`: `queue_name`, `id`, `seq`, `priority`, `type`, `payload`, `reason text not null`, `attempts int not null default 0`, `dead_at timestamptz not null default now()`, `primary key (queue_name, id)`
+- Both tables `PARTITION BY LIST (queue_name)` with `DEFAULT` partitions `task_queues_default` / `dead_letters_default`; migration-defined SQL function `add_queue_partition(queue)` (called by `database.AddQueuePartition`) adds `<table>_q_<queue>` pairs (errors on >63-byte names, existing partitions, or rows already in the default partition).
 
 **RollOut behavior:** reject empty `targetSchema`; `CREATE SCHEMA IF NOT EXISTS` for that schema (quoted identifier via pgx if needed — prefer migrate connection with `search_path` set and a first statement `CREATE SCHEMA IF NOT EXISTS`); then `mgr.Up` with `TargetSchema`. Treat `migrate.ErrNoChange` as success. `RollDown` uses `mgr.Down` with the same schema; empty schema rejected.
 
@@ -89,7 +90,7 @@ Init git if needed. `go mod init github.com/barnowlsnest/pgqs-taskqueue`, set `g
 
 - [ ] **Step 2: Write failing test `TestDatabaseSuite/TestRollOutCreatesTablesInTargetSchema`**
 
-Assertions: create container; `RollOut(ctx, connStr, "tq_tenant_a")`; query `information_schema.tables` for schema `tq_tenant_a` and names `task_queues`, `taskqueue_dead_letters` → true; same names in `public` → false. Second test: `RollOut(ctx, connStr, "")` → error.
+Assertions: create container; `RollOut(ctx, connStr, "tq_tenant_a")`; query `information_schema.tables` for schema `tq_tenant_a` and names `task_queues`, `dead_letters` → true; same names in `public` → false. Second test: `RollOut(ctx, connStr, "")` → error.
 
 - [ ] **Step 3: Run test — expect fail**
 

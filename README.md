@@ -19,6 +19,27 @@ if err := database.RollOut(ctx, dbURL, "tenant_tasks"); err != nil {
 Use `database.RollDown(ctx, dbURL, "tenant_tasks")` to roll the migrations
 back. An empty schema is rejected by both functions.
 
+### Per-queue partitions
+
+`task_queues` and `dead_letters` are list-partitioned by queue name. Every
+queue lands in the catch-all `task_queues_default` / `dead_letters_default`
+partitions unless it has its own. Give a busy queue its own partitions, so its
+vacuum, bloat and index size stay separate from other queues:
+
+```go
+if err := database.AddQueuePartition(ctx, dbURL, "tenant_tasks", "email"); err != nil {
+	return err
+}
+```
+
+This calls the `tenant_tasks.add_queue_partition('email')` SQL function that
+`RollOut` installs (it can also be called directly from SQL). It creates
+`task_queues_q_email` and `dead_letters_q_email` in one statement. Call it before the queue is first used: it fails if the default
+partitions already hold rows for that queue. It also fails if the partitions
+already exist, or if the queue name makes a partition name longer than 63
+bytes. Creating a partition briefly locks the parent table for every queue.
+`RollDown` drops all partitions with the tables.
+
 ## Usage
 
 ```bash

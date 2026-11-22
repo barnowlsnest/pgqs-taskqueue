@@ -10,6 +10,8 @@ import (
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
 	"github.com/stretchr/testify/suite"
+
+	"github.com/barnowlsnest/pgqs-taskqueue/pkg/database"
 )
 
 const (
@@ -341,6 +343,45 @@ func (s *QueueIntegrationSuite) TestRedriveUnknownTypeKeepsStoredBytes() {
 	s.Equal("ghost", task.Type())
 	s.Equal([]byte("raw-bytes"), task.Payload())
 	s.NoError(task.Do(ctx), "a process with the codec decodes and runs it")
+}
+
+// A queue with its own partitions must behave exactly like one in the
+// catch-all partitions: retry, dead-letter (with attempts) and redrive.
+func (s *QueueIntegrationSuite) TestPartitionedQueue() {
+	ctx := s.base.ctx
+	s.Require().NoError(database.AddQueuePartition(ctx, s.base.connStr, testSchema, s.base.queueName))
+	queue, backend, dlq := s.newQueue()
+
+	s.Require().NoError(queue.Enqueue(ctx, echoTask(1, 1, 0, "partitioned")))
+	s.Equal(1, s.partitionRows("task_queues_q_"+s.base.queueName))
+	s.Zero(s.partitionRows("task_queues_default"))
+
+	s.failUntilDead(queue, 1, "partitioned")
+	s.requireLens(backend, dlq, 0, 1)
+	s.Equal(1, s.partitionRows("dead_letters_q_"+s.base.queueName))
+	s.Zero(s.partitionRows("dead_letters_default"))
+
+	dead, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(dead, 1)
+	s.Equal(integrationMaxAttempts, dead[0].Attempts)
+
+	s.Require().NoError(queue.Redrive(ctx, 1))
+	claim, err := queue.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err)
+	s.requireDurable(claim.Task(), 1, "partitioned")
+	s.Require().NoError(claim.Ack(ctx))
+	s.requireLens(backend, dlq, 0, 0)
+}
+
+// partitionRows counts the queue's rows in one partition of the schema.
+func (s *QueueIntegrationSuite) partitionRows(partition string) int {
+	s.T().Helper()
+
+	var count int
+	query := fmt.Sprintf(`SELECT count(*) FROM %q.%q WHERE queue_name = $1`, testSchema, partition)
+	s.Require().NoError(s.base.pool.QueryRow(s.base.ctx, query, s.base.queueName).Scan(&count))
+	return count
 }
 
 func (s *QueueIntegrationSuite) TestSurviveNewBackendInstance() {

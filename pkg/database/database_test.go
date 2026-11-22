@@ -61,7 +61,7 @@ func (s *DatabaseSuite) TestRollOutCreatesTablesInTargetSchema() {
 	s.Require().NoError(RollOut(s.ctx, s.connStr, testSchema))
 	s.Require().NoError(RollOut(s.ctx, s.connStr, testSchema))
 
-	for _, table := range []string{"task_queues", "taskqueue_dead_letters"} {
+	for _, table := range []string{"task_queues", "dead_letters"} {
 		s.True(s.tableExists(testSchema, table))
 		s.False(s.tableExists("public", table))
 	}
@@ -79,7 +79,7 @@ func (s *DatabaseSuite) TestRollDownRemovesTablesFromTargetSchema() {
 	s.Require().NoError(RollDown(s.ctx, s.connStr, schema))
 
 	s.False(s.tableExists(schema, "task_queues"))
-	s.False(s.tableExists(schema, "taskqueue_dead_letters"))
+	s.False(s.tableExists(schema, "dead_letters"))
 }
 
 // Mixed-case names must not be case-folded on the way to the migrations.
@@ -88,14 +88,14 @@ func (s *DatabaseSuite) TestRollOutAndDownKeepMixedCaseSchema() {
 
 	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
 	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
-	for _, table := range []string{"task_queues", "taskqueue_dead_letters"} {
+	for _, table := range []string{"task_queues", "dead_letters"} {
 		s.True(s.tableExists(schema, table))
 		s.False(s.tableExists("tqtenant_mixed", table))
 	}
 
 	s.Require().NoError(RollDown(s.ctx, s.connStr, schema))
 	s.False(s.tableExists(schema, "task_queues"))
-	s.False(s.tableExists(schema, "taskqueue_dead_letters"))
+	s.False(s.tableExists(schema, "dead_letters"))
 }
 
 func (s *DatabaseSuite) TestRollDownRejectsEmptySchema() {
