@@ -209,9 +209,23 @@ func (b *Backend) claimSQL(token string, visibility time.Duration) (sql string, 
 		Prepared(true))
 }
 
-// Ack permanently removes the leased task.
+// Ack permanently removes the leased task, but only while the lease is live by
+// the database clock. An expired lease returns taskqueue.ErrLeaseNotFound and
+// is left to the reaper, so a task is never both acked and dead-lettered.
+//
+// The deadline is compared with clock_timestamp(), not now(): now() is fixed
+// when the statement starts, so an Ack that started just before the deadline
+// and then waited on a lock would still pass. clock_timestamp() is evaluated
+// when the row is checked, including the re-check PostgreSQL makes after
+// waiting on a row that DeadLetter.Add has locked and rewritten. A row that
+// DeadLetter.MoveLease deleted is simply gone once the wait ends.
+//
+// Nack deliberately has no such check, because the reaper settles expired
+// leases through it.
 func (b *Backend) Ack(ctx context.Context, token string) error {
-	return b.release(ctx, "ack", postgres.SQL().Delete(b.table).Where(b.leased(token)).Prepared(true))
+	return b.release(ctx, "ack", postgres.SQL().Delete(b.table).
+		Where(b.leased(token), goqu.C(colLeaseDeadline).Gt(goqu.L("clock_timestamp()"))).
+		Prepared(true))
 }
 
 // Nack releases the lease. With requeue the task becomes claimable again and

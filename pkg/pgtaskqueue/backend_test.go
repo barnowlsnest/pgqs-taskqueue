@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
+	"github.com/doug-martin/goqu/v9"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -181,6 +182,27 @@ func (s *BackendSuite) TestReapExpiredDoesNotMutateThenNackRequeues() {
 	s.Equal(2, again.Attempt())
 }
 
+// A late Ack must not delete an expired lease: the row stays for the reaper,
+// which can still settle it through Nack.
+func (s *BackendSuite) TestAckRejectsExpiredLease() {
+	backend := s.newBackend()
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")))
+
+	lease, err := backend.Claim(s.ctx, 50*time.Millisecond)
+	s.Require().NoError(err)
+	s.Require().Eventually(func() bool {
+		expired, reapErr := backend.ReapExpired(s.ctx, time.Now())
+		return reapErr == nil && len(expired) == 1
+	}, 5*time.Second, 25*time.Millisecond)
+
+	s.ErrorIs(backend.Ack(s.ctx, lease.Token()), taskqueue.ErrLeaseNotFound)
+	byToken := goqu.C(colLeaseToken).Eq(lease.Token())
+	s.Equal(1, s.countRows(backend.table, byToken), "expired row must stay for the reaper")
+
+	s.Require().NoError(backend.Nack(s.ctx, lease.Token(), false), "the reaper settles expired leases via Nack")
+	s.Zero(s.countRows(backend.table, byToken))
+}
+
 func (s *BackendSuite) TestReapExpiredIgnoresLiveLeases() {
 	backend := s.newBackend()
 	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")))
@@ -238,7 +260,7 @@ func (s *BackendSuite) TestReapExpiredIsBatched() {
 
 	for _, l := range expired {
 		s.NotEqual(uint64(reapBatchSize+1), l.Task().ID(), "the last-claimed lease must wait for the next sweep")
-		s.Require().NoError(backend.Ack(s.ctx, l.Token()))
+		s.Require().NoError(backend.Nack(s.ctx, l.Token(), false)) // as the reaper settles them
 	}
 
 	s.Require().Eventually(func() bool {

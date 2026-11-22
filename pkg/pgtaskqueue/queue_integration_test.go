@@ -189,6 +189,41 @@ func (s *QueueIntegrationSuite) TestRedrive() {
 	s.ErrorIs(queue.Redrive(ctx, 9), taskqueue.ErrLeaseNotFound)
 }
 
+// A worker that finishes after its lease expired must be told so, and the task
+// must be redelivered rather than counted as done or dead-lettered.
+func (s *QueueIntegrationSuite) TestLateAckIsRejectedAndTaskRedelivered() {
+	const visibility = time.Second
+
+	ctx := s.base.ctx
+	backend := s.base.newBackend()
+	dlq := s.newDeadLetter()
+	queue, err := taskqueue.New(ctx,
+		taskqueue.WithBackend(backend),
+		taskqueue.WithDeadLetter(dlq),
+		taskqueue.WithMaxAttempts(integrationMaxAttempts),
+		taskqueue.WithVisibilityTimeout(visibility),
+		taskqueue.WithReapInterval(50*time.Millisecond),
+	)
+	s.Require().NoError(err)
+	s.T().Cleanup(func() { s.NoError(queue.Close(context.Background())) })
+
+	s.Require().NoError(queue.Enqueue(ctx, echoTask(1, 1, 0, "slow")))
+
+	late, err := queue.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err)
+	time.Sleep(visibility + 200*time.Millisecond) // the task outlives its lease
+
+	s.ErrorIs(late.Ack(ctx), taskqueue.ErrLeaseNotFound)
+
+	again, err := queue.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err, "the reaper must requeue the expired lease")
+	s.requireDurable(again.Task(), 1, "slow")
+	s.Require().NoError(again.Ack(ctx))
+
+	s.requireLens(backend, dlq, 0, 0)
+	s.Zero(s.taskRows())
+}
+
 // Workers holding an unknown-type lease and an ordinary lease crash. The
 // reaper must route both through the normal policy: with MaxAttempts=1 both
 // reach the DLQ, the poison row with its original type and payload bytes.

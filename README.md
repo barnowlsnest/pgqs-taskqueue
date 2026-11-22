@@ -130,9 +130,66 @@ onto the queue.
 A claimed task whose type has no registered codec is not an error: its `Do`
 fails with `pgtaskqueue.ErrUnknownType`, so `Nack` retries or dead-letters it
 like any other failure, with the original type and payload kept. Expired leases
-are reaped in batches of up to 500 per sweep. A task is dead-lettered only
-while its row still exists, so when two processes settle the same lease (two
-reapers, or a reaper and a worker's late Ack) only the first one counts.
+are reaped in batches of up to 500 per sweep.
+
+### Dead-lettering is atomic when the backend and store are paired
+
+A `DeadLetter` and a `Backend` built on the same pool, schema and queue name
+(as in the example above, which shares `opts`) are paired: `DeadLetter`
+implements go-asynctasklib's `taskqueue.LeaseMover`, so the queue dead-letters
+an exhausted lease with one statement that deletes the task row by its lease
+token and writes it to `dead_letters`. Only the holder of the current token can
+move a task: when two reapers settle the same lease the first moves it and the
+second finds nothing, and a stale reaper whose task has since been redriven
+finds nothing too. Both get `ErrLeaseNotFound`.
+
+Pairing is checked once in `taskqueue.New`, on the exact `*pgtaskqueue.Backend`
+value passed to `WithBackend`. Wrapping the backend (for example in an
+instrumentation decorator), or building the two on separate pools to the same
+database, turns pairing off without any error. The queue then falls back to
+`DeadLetter.Add` followed by `Backend.Nack`. `Add` writes only while the task
+row exists, so a late second reaper writes nothing, but it matches the row by id
+rather than by token: a stale reaper whose task was redriven in the meantime
+could still dead-letter it.
+
+### Delivery is at least once
+
+`Ack` succeeds only while the lease is live by the database clock, checked at
+the moment the row is deleted, not when the statement started. A worker that
+finishes after its visibility timeout gets `taskqueue.ErrLeaseNotFound` from
+`claim.Ack`, and the reaper retries or dead-letters the task as if the worker
+had crashed. Dead-lettering takes the task row's lock in the same statement
+that writes the dead-letter entry (the paired move deletes the row; the `Add`
+fallback rewrites it), so an `Ack` that was waiting on that row, for example
+behind `AddQueuePartition`'s lock, finds it gone or re-checks the deadline
+afterwards, and fails. A task is therefore never both acked and dead-lettered,
+but a task that runs past its lease may run again. To keep that safe:
+
+1. **Make tasks idempotent, keyed by task id.** In the same transaction as the
+   task's own writes, record its id in a table of processed ids
+   (`INSERT ... ON CONFLICT DO NOTHING`) and skip the work if the id was
+   already there. A second run then changes nothing. This is the only real
+   guarantee against duplicate effects.
+2. **Size the lease above the longest run.** Set
+   `taskqueue.WithVisibilityTimeout` well above the task's worst-case runtime,
+   and give `Do` a context deadline shorter than that timeout, so a slow task
+   fails and is retried instead of still running when its lease expires:
+
+```go
+const visibility = 2 * time.Minute
+
+queue, err := taskqueue.New(ctx,
+	taskqueue.WithBackend(backend),
+	taskqueue.WithDeadLetter(deadLetter),
+	taskqueue.WithVisibilityTimeout(visibility),
+)
+// ...
+runCtx, cancel := context.WithTimeout(ctx, visibility-10*time.Second)
+err = claim.Task().Do(runCtx)
+cancel()
+```
+
+The second measure makes reruns rare, and the first makes them harmless.
 
 ## Development
 

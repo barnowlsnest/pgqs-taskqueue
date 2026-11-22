@@ -10,6 +10,8 @@ import (
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
 	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
 	"github.com/doug-martin/goqu/v9"
+	"github.com/doug-martin/goqu/v9/exp"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -365,4 +367,145 @@ func (s *DeadLetterSuite) TestCanceledContext() {
 	s.ErrorIs(dlq.Remove(ctx, 1), context.Canceled)
 	_, err = dlq.Len(ctx)
 	s.ErrorIs(err, context.Canceled)
+}
+
+// A worker's Ack that started before the deadline but waited on the row while
+// a reaper dead-lettered it must fail, or the task would be both acked and
+// dead-lettered. The test plays the reaper inside its own transaction: it locks
+// the row first, so the Ack is waiting on it, then runs the dead-letter
+// statement once the lease has expired and commits. Both the atomic move and
+// the Add fallback (used when the backend is not paired) are covered.
+func (s *DeadLetterSuite) TestAckWaitingOnReaperDeadLetterFails() {
+	cases := []struct {
+		name      string
+		id        uint64
+		statement func(dlq *DeadLetter, lease taskqueue.Lease, reason error) (string, []any, error)
+		rowLeft   bool
+	}{
+		{
+			name: "move",
+			id:   1,
+			statement: func(dlq *DeadLetter, lease taskqueue.Lease, reason error) (string, []any, error) {
+				return dlq.moveSQL(lease.Token(), reason)
+			},
+		},
+		{
+			name: "add fallback",
+			id:   2,
+			statement: func(dlq *DeadLetter, lease taskqueue.Lease, reason error) (string, []any, error) {
+				return dlq.addSQL(lease.Task().(DurableTask), reason)
+			},
+			rowLeft: true,
+		},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.runAckWaitingOnReaper(tc.id, tc.statement, tc.rowLeft)
+		})
+	}
+}
+
+func (s *DeadLetterSuite) runAckWaitingOnReaper(
+	id uint64,
+	statement func(dlq *DeadLetter, lease taskqueue.Lease, reason error) (string, []any, error),
+	rowLeft bool,
+) {
+	s.T().Helper()
+
+	// The lease must outlast the setup below on a slow machine, and the expiry
+	// wait must outlast the lease.
+	const (
+		leaseFor     = 5 * time.Second
+		expiryWithin = leaseFor + 5*time.Second
+	)
+
+	ctx := s.base.ctx
+	backend := s.base.newBackend()
+	dlq := s.newDeadLetter()
+	s.Require().NoError(backend.Enqueue(ctx, echoTask(id, id, taskqueue.PriorityNormal, "slow")))
+	lease, err := backend.Claim(ctx, leaseFor)
+	s.Require().NoError(err)
+
+	reaper, err := s.base.pool.Begin(ctx)
+	s.Require().NoError(err)
+	defer func() { _ = reaper.Rollback(context.WithoutCancel(ctx)) }()
+	s.execIn(reaper, postgres.SQL().From(backend.table).Select(colID).
+		Where(backend.leased(lease.Token())).ForUpdate(exp.Wait).Prepared(true))
+
+	ackErr := make(chan error, 1)
+	go func() { ackErr <- backend.Ack(ctx, lease.Token()) }()
+
+	// Eventually runs its condition in another goroutine, where Require must
+	// not be called; query errors just keep it waiting until it times out.
+	s.Require().Eventually(func() bool {
+		n, err := queryCount(ctx, s.base.pool, goqu.S("pg_catalog").Table("pg_stat_activity"),
+			goqu.C("wait_event_type").Eq("Lock"), goqu.C("state").Eq("active"))
+		return err == nil && n > 0
+	}, 5*time.Second, 10*time.Millisecond, "Ack must be waiting on the row lock")
+	s.Require().Equal(1, s.countIn(reaper, backend.table,
+		backend.leased(lease.Token()), goqu.C(colLeaseDeadline).Gt(goqu.L("clock_timestamp()"))),
+		"Ack must have started while the lease was still live")
+
+	s.Require().Eventually(func() bool {
+		n, err := queryCount(ctx, reaper, backend.table,
+			backend.leased(lease.Token()), goqu.C(colLeaseDeadline).Lte(goqu.L("clock_timestamp()")))
+		return err == nil && n == 1
+	}, expiryWithin, 25*time.Millisecond, "lease must expire while Ack waits")
+
+	sql, args, err := statement(dlq, lease, errors.New("lease expired"))
+	s.Require().NoError(err)
+	_, err = reaper.Exec(ctx, sql, args...)
+	s.Require().NoError(err)
+	s.Require().NoError(reaper.Commit(ctx))
+
+	s.ErrorIs(<-ackErr, taskqueue.ErrLeaseNotFound, "a late Ack must not delete a dead-lettered task")
+	dead, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(dead, 1)
+	s.Equal(id, dead[0].Task.ID())
+
+	if rowLeft {
+		s.Require().NoError(backend.Nack(ctx, lease.Token(), false), "after Add the reaper finishes with Nack")
+		return
+	}
+	s.ErrorIs(backend.Nack(ctx, lease.Token(), false), taskqueue.ErrLeaseNotFound, "the move already removed the row")
+	s.Require().NoError(dlq.Remove(ctx, id))
+}
+
+// execIn runs a prepared goqu query inside tx, discarding its rows.
+func (s *DeadLetterSuite) execIn(tx pgx.Tx, q sqlBuilder) {
+	s.T().Helper()
+
+	sql, args, err := q.ToSQL()
+	s.Require().NoError(err)
+	_, err = tx.Exec(s.base.ctx, sql, args...)
+	s.Require().NoError(err)
+}
+
+// countIn counts the rows of table matching every condition, inside tx.
+func (s *DeadLetterSuite) countIn(tx pgx.Tx, table exp.IdentifierExpression, where ...exp.Expression) int {
+	s.T().Helper()
+
+	count, err := queryCount(s.base.ctx, tx, table, where...)
+	s.Require().NoError(err)
+	return count
+}
+
+// rowQuerier is satisfied by both a pool and a transaction.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// queryCount counts the rows of table matching every condition. It returns
+// errors instead of failing the test, so it is safe inside Eventually.
+func queryCount(ctx context.Context, q rowQuerier, table exp.IdentifierExpression, where ...exp.Expression) (int, error) {
+	sql, args, err := postgres.SQL().From(table).Select(goqu.COUNT(goqu.Star())).Where(where...).Prepared(true).ToSQL()
+	if err != nil {
+		return 0, err
+	}
+
+	var count int
+	err = q.QueryRow(ctx, sql, args...).Scan(&count)
+	return count, err
 }

@@ -3,7 +3,7 @@ module github.com/barnowlsnest/pgqs-taskqueue
 go 1.27
 
 require (
-	github.com/barnowlsnest/go-asynctasklib/v2 v2.5.0
+	github.com/barnowlsnest/go-asynctasklib/v2 v2.6.0
 	github.com/barnowlsnest/pgqs-harness/v2 v2.2.2
 	github.com/doug-martin/goqu/v9 v9.27.0
 	github.com/golang-migrate/migrate/v4 v4.20.1
