@@ -19,7 +19,8 @@ const (
 
 // QueueIntegrationSuite wires the Postgres Backend and DeadLetter into
 // taskqueue.Queue and exercises the retry / dead-letter policy end to end.
-// It reuses BackendSuite's container, pool, registry and helpers.
+// It reuses BackendSuite's setup and helpers and starts its own Postgres
+// container.
 type QueueIntegrationSuite struct {
 	suite.Suite
 	base *BackendSuite
@@ -162,6 +163,7 @@ func (s *QueueIntegrationSuite) TestMaxAttemptsGoesToPostgresDLQ() {
 	s.Require().Len(dead, 1)
 	s.requireDurable(dead[0].Task, 7, "always-fails")
 	s.EqualError(dead[0].Reason, "boom")
+	s.Equal(integrationMaxAttempts, dead[0].Attempts, "attempts is copied from the task row")
 	s.Equal(0, s.base.leasedRows(testSchema, s.base.queueName))
 
 	_, err = queue.Dequeue(ctx, 0)
@@ -189,10 +191,9 @@ func (s *QueueIntegrationSuite) TestRedrive() {
 	s.ErrorIs(queue.Redrive(ctx, 9), taskqueue.ErrLeaseNotFound)
 }
 
-// An unknown-type row claimed by a process lacking its codec stays leased. The
-// reaper must route it (and a crashed worker's ordinary lease) through the
-// normal policy: with MaxAttempts=1 both reach the DLQ, the poison row with its
-// original type and payload bytes.
+// Workers holding an unknown-type lease and an ordinary lease crash. The
+// reaper must route both through the normal policy: with MaxAttempts=1 both
+// reach the DLQ, the poison row with its original type and payload bytes.
 func (s *QueueIntegrationSuite) TestReaperRoutesUnknownTypeWithoutBlockingOthers() {
 	ctx := s.base.ctx
 	onlyEcho := NewRegistry()
@@ -209,9 +210,9 @@ func (s *QueueIntegrationSuite) TestReaperRoutesUnknownTypeWithoutBlockingOthers
 	s.Require().NoError(backend.Enqueue(ctx, ghost))
 	s.Require().NoError(backend.Enqueue(ctx, echoTask(2, 2, taskqueue.PriorityNormal, "crashed-worker")))
 
+	_, err = backend.Claim(ctx, 100*time.Millisecond) // workers "crash" holding both leases
+	s.Require().NoError(err)
 	_, err = backend.Claim(ctx, 100*time.Millisecond)
-	s.Require().ErrorIs(err, ErrUnknownType)
-	_, err = backend.Claim(ctx, 100*time.Millisecond) // "worker crashes" holding this lease
 	s.Require().NoError(err)
 
 	queue, err := taskqueue.New(ctx,
@@ -240,6 +241,106 @@ func (s *QueueIntegrationSuite) TestReaperRoutesUnknownTypeWithoutBlockingOthers
 	s.Equal("ghost", byID[1].Type())
 	s.Equal([]byte("raw-bytes"), byID[1].Payload())
 	s.Equal(testType, byID[2].Type())
+}
+
+// A worker without the codec for a row's type must not stop: Dequeue hands
+// back the raw envelope, Do fails, and Nack dead-letters it after the attempt
+// ceiling while the next task is still served.
+func (s *QueueIntegrationSuite) TestDequeueUnknownTypeIsNackedToDLQ() {
+	ctx := s.base.ctx
+	onlyEcho := NewRegistry()
+	s.Require().NoError(onlyEcho.Register(bytesCodec{typeName: testType}))
+	opts := []Option{WithQueueName(s.base.queueName), WithRegistry(onlyEcho)}
+	backend, err := NewBackend(s.base.pool, testSchema, opts...)
+	s.Require().NoError(err)
+	dlq, err := NewDeadLetter(s.base.pool, testSchema, opts...)
+	s.Require().NoError(err)
+	queue, err := taskqueue.New(ctx,
+		taskqueue.WithBackend(backend),
+		taskqueue.WithDeadLetter(dlq),
+		taskqueue.WithMaxAttempts(integrationMaxAttempts),
+		taskqueue.WithVisibilityTimeout(time.Minute),
+	)
+	s.Require().NoError(err)
+	s.T().Cleanup(func() { s.NoError(queue.Close(context.Background())) })
+
+	ghost := &BytesTask{
+		id: 1, seq: 1, priority: taskqueue.PriorityHigh, typeName: "ghost", payload: []byte("raw-bytes"),
+	}
+	s.Require().NoError(queue.Enqueue(ctx, ghost))
+	s.Require().NoError(queue.Enqueue(ctx, echoTask(2, 2, taskqueue.PriorityNormal, "after-ghost")))
+
+	for range integrationMaxAttempts {
+		claim, err := queue.Dequeue(ctx, integrationDequeueWait)
+		s.Require().NoError(err)
+		s.Require().Equal(uint64(1), claim.Task().ID())
+		doErr := claim.Task().Do(ctx)
+		s.Require().ErrorIs(doErr, ErrUnknownType)
+		s.Require().NoError(claim.Nack(ctx, doErr))
+	}
+	s.requireLens(backend, dlq, 1, 1)
+
+	claim, err := queue.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err)
+	s.requireDurable(claim.Task(), 2, "after-ghost")
+	s.Require().NoError(claim.Ack(ctx))
+
+	dead, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(dead, 1)
+	raw, ok := dead[0].Task.(DurableTask)
+	s.Require().True(ok)
+	s.Equal("ghost", raw.Type())
+	s.Equal([]byte("raw-bytes"), raw.Payload())
+	s.Contains(dead[0].Reason.Error(), ErrUnknownType.Error(), "reason is stored as text, so only the message survives")
+}
+
+// A dead-lettered task this process cannot decode must still redrive with its
+// original type and payload, so a process that has the codec can run it.
+func (s *QueueIntegrationSuite) TestRedriveUnknownTypeKeepsStoredBytes() {
+	ctx := s.base.ctx
+	onlyEcho := NewRegistry()
+	s.Require().NoError(onlyEcho.Register(bytesCodec{typeName: testType}))
+	opts := []Option{WithQueueName(s.base.queueName), WithRegistry(onlyEcho)}
+	backend, err := NewBackend(s.base.pool, testSchema, opts...)
+	s.Require().NoError(err)
+	dlq, err := NewDeadLetter(s.base.pool, testSchema, opts...)
+	s.Require().NoError(err)
+	queue, err := taskqueue.New(ctx,
+		taskqueue.WithBackend(backend),
+		taskqueue.WithDeadLetter(dlq),
+		taskqueue.WithMaxAttempts(1),
+		taskqueue.WithVisibilityTimeout(time.Minute),
+	)
+	s.Require().NoError(err)
+	s.T().Cleanup(func() { s.NoError(queue.Close(context.Background())) })
+
+	ghost := &BytesTask{
+		id: 1, seq: 3, priority: taskqueue.PriorityHigh, typeName: "ghost", payload: []byte("raw-bytes"),
+	}
+	s.Require().NoError(queue.Enqueue(ctx, ghost))
+	claim, err := queue.Dequeue(ctx, integrationDequeueWait)
+	s.Require().NoError(err)
+	s.Require().NoError(claim.Nack(ctx, claim.Task().Do(ctx)))
+	s.requireLens(backend, dlq, 0, 1)
+
+	s.Require().NoError(queue.Redrive(ctx, 1))
+	s.requireLens(backend, dlq, 1, 0)
+
+	withGhost := NewRegistry()
+	s.Require().NoError(withGhost.Register(bytesCodec{typeName: "ghost"}))
+	capable, err := NewBackend(s.base.pool, testSchema, WithQueueName(s.base.queueName), WithRegistry(withGhost))
+	s.Require().NoError(err)
+	lease, err := capable.Claim(ctx, time.Minute)
+	s.Require().NoError(err)
+	task, ok := lease.Task().(DurableTask)
+	s.Require().True(ok)
+	s.Equal(uint64(1), task.ID())
+	s.Equal(uint64(3), task.Seq())
+	s.Equal(taskqueue.PriorityHigh, task.Priority())
+	s.Equal("ghost", task.Type())
+	s.Equal([]byte("raw-bytes"), task.Payload())
+	s.NoError(task.Do(ctx), "a process with the codec decodes and runs it")
 }
 
 func (s *QueueIntegrationSuite) TestSurviveNewBackendInstance() {

@@ -25,7 +25,7 @@
 ## Review Focus
 
 - Duplicate `(queue_name, id)` enqueue — expect a clear unique-violation error, not a silent overwrite of a leased row.
-- `Claim` when registry lacks the row’s `type` — expect error; row stays leased until visibility expiry (not deleted).
+- `Claim` when registry lacks the row’s `type` — expect a lease on the raw envelope whose `Do` fails with `ErrUnknownType`; the row stays leased until Ack/Nack or visibility expiry.
 - `DeadLetter.Add` then `taskqueue.Queue.Redrive` — reconstructed task must still satisfy `DurableTask` so re-enqueue works.
 - Two backends on different schemas sharing one pool — claims must not cross schemas.
 - `Nack(requeue=false)` after DLQ path — task row removed; DLQ row retained.
@@ -177,12 +177,12 @@ EOF
   - `Backend` methods matching `taskqueue.Backend`
   - Options: `WithQueueName(string)` default `"default"`; `WithMode(taskqueue.Mode)` default `ModePriority`; `WithRegistry(*Registry)` required (nil → error)
 
-**Claim algorithm (pin this):** single transaction; `UPDATE … SET lease_token=$token, lease_deadline=now()+$visibility, attempt=attempt+1 WHERE (queue_name, id) IN (SELECT queue_name, id FROM … WHERE queue_name=$q AND lease_token IS NULL ORDER BY <mode> FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING …`; hydrate via registry; on registry error, return error without clearing the lease (row remains leased). Empty selection → `taskqueue.ErrQueueEmpty`.
+**Claim algorithm (pin this):** single transaction; `UPDATE … SET lease_token=$token, lease_deadline=now()+$visibility, attempt=attempt+1 WHERE (queue_name, id) IN (SELECT queue_name, id FROM … WHERE queue_name=$q AND lease_token IS NULL ORDER BY <mode> FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING …`; hydrate via registry; on registry error, return a lease on the raw envelope (its `Do` fails with `ErrUnknownType`) so the Nack path retries or dead-letters it. Empty selection → `taskqueue.ErrQueueEmpty`.
 
 **Ack:** `DELETE … WHERE lease_token=$token`; 0 rows → `ErrLeaseNotFound`.  
 **Nack requeue:** clear token/deadline where token matches; keep attempt.  
 **Nack drop:** delete by token.  
-**ReapExpired:** `SELECT … WHERE queue_name=$q AND lease_token IS NOT NULL AND lease_deadline <= now()` — no mutation; hydrate each.  
+**ReapExpired:** `SELECT … WHERE queue_name=$q AND lease_token IS NOT NULL AND lease_deadline <= now()` `ORDER BY lease_deadline, id LIMIT 500` — no mutation; hydrate each, returning an undecodable row as a raw envelope instead of failing the sweep.  
 **Len:** count rows with `lease_token IS NULL` for queue.  
 **Enqueue:** insert from `DurableTask`; unique violation → wrapped error.
 
@@ -195,7 +195,7 @@ Cover at least:
 - `TestReapExpiredDoesNotMutateThenNackRequeues`
 - `TestClaimEmpty`
 - `TestDuplicateID`
-- `TestUnknownTypeLeavesRowLeased`
+- `TestClaimUnknownTypeReturnsEnvelope`
 - `TestEmptySchemaRejected`
 - `TestSchemaIsolation` (two schemas, enqueue in A, claim on B → empty; claim on A → task)
 
@@ -235,13 +235,13 @@ EOF
   - `func NewDeadLetter(pool *postgres.DBPool, schema string, opts ...Option) (*DeadLetter, error)`
   - Methods matching `taskqueue.DeadLetter`
   - `Add` upserts by `(queue_name, id)` (overwrite like memory map); requires `DurableTask`; stores `reason.Error()` text
-  - `List` returns up to `limit` (limit≤0 → all), hydrating via registry
+  - `List` returns up to `limit` (limit≤0 → all), hydrating via registry; an undecodable row is returned as a raw envelope so List and Redrive keep working
   - `Remove` by id within queue_name; missing id is success (memory deletes no-op)
   - `Len` counts rows for queue_name
 
 - [ ] **Step 1: Write failing tests**
 
-`TestDeadLetterSuite/TestAddListRemoveLen`, `TestAddOverwritesSameID`, `TestAddRejectsNonDurable`, `TestListUnknownType` (keep row; return error or skip — **pin:** `List` returns error on first undecodable row, does not delete it).
+`TestDeadLetterSuite/TestAddListRemoveLen`, `TestAddOverwritesSameID`, `TestAddRejectsNonDurable`, `TestListUnknownTypeReturnsEnvelope` (keep row; List returns it as a raw envelope with the stored type and payload).
 
 - [ ] **Step 2: Run — expect fail**
 

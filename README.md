@@ -28,6 +28,9 @@ go get github.com/barnowlsnest/pgqs-taskqueue
 Tasks must implement `pgtaskqueue.DurableTask` (a `taskqueue.Task` plus
 `Type()` and `Payload()`), and each task type needs a `Codec` registered so
 claimed and dead-lettered tasks can be rebuilt from their stored bytes.
+Register every codec before workers start; the registry is not safe for
+concurrent use. Ids, seqs and priorities are stored as `bigint`, so values above
+`math.MaxInt64` are rejected on enqueue.
 
 ```go
 const schema = "tenant_tasks"
@@ -92,6 +95,11 @@ Any number of backends, in any number of processes, may share a queue; claims
 use `FOR UPDATE SKIP LOCKED` and time-based leases, so no connection is held
 while a task runs. `queue.Redrive(ctx, id)` moves a dead-lettered task back
 onto the queue.
+
+A claimed task whose type has no registered codec is not an error: its `Do`
+fails with `pgtaskqueue.ErrUnknownType`, so `Nack` retries or dead-letters it
+like any other failure, with the original type and payload kept. Expired leases
+are reaped in batches of up to 500 per sweep.
 
 ## Development
 

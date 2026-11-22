@@ -53,20 +53,25 @@ func NewDeadLetter(pool *postgres.DBPool, schema string, opts ...Option) (*DeadL
 	}
 
 	table := pgx.Identifier{schema, deadLettersTable}.Sanitize()
+	tasks := pgx.Identifier{schema, tasksTable}.Sanitize()
 
 	return &DeadLetter{
 		pool:     pool,
 		queue:    cfg.queueName,
 		registry: cfg.registry,
 
-		addSQL: `INSERT INTO ` + table + ` (queue_name, id, seq, priority, type, payload, reason)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
+		// attempts is read from the task row, which still exists because
+		// taskqueue.Queue adds to the DLQ before dropping it from the backend.
+		addSQL: `INSERT INTO ` + table + ` (queue_name, id, seq, priority, type, payload, reason, attempts)
+			VALUES ($1, $2, $3, $4, $5, $6, $7,
+				COALESCE((SELECT attempt FROM ` + tasks + ` WHERE queue_name = $1 AND id = $2), 0))
 			ON CONFLICT (queue_name, id) DO UPDATE SET
 				seq = EXCLUDED.seq,
 				priority = EXCLUDED.priority,
 				type = EXCLUDED.type,
 				payload = EXCLUDED.payload,
 				reason = EXCLUDED.reason,
+				attempts = EXCLUDED.attempts,
 				dead_at = now()`,
 		listSQL: `SELECT id, seq, priority, type, payload, reason, attempts, dead_at
 			FROM ` + table + `
@@ -80,7 +85,9 @@ func NewDeadLetter(pool *postgres.DBPool, schema string, opts ...Option) (*DeadL
 
 // Add stores task with the failure reason, overwriting any existing entry for
 // the same id in the queue. The task must implement DurableTask. A nil reason
-// is stored as the empty string.
+// is stored as the empty string. Attempts is copied from the task's row in the
+// backend table; it is 0 when no such row exists (e.g. Add called directly).
+// Ids, seqs and priorities above math.MaxInt64 are rejected (bigint storage).
 func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -145,26 +152,18 @@ func (d *DeadLetter) List(ctx context.Context, limit int) ([]taskqueue.DeadTask,
 	listed := []taskqueue.DeadTask{}
 	for rows.Next() {
 		var (
-			id, seq, priority int64
-			typeName, reason  string
-			payload           []byte
-			attempts          int
-			deadAt            time.Time
+			id, seq          uint64
+			priority         taskqueue.Priority
+			typeName, reason string
+			payload          []byte
+			attempts         int
+			deadAt           time.Time
 		)
 		if err := rows.Scan(&id, &seq, &priority, &typeName, &payload, &reason, &attempts, &deadAt); err != nil {
 			return nil, fmt.Errorf("pgtaskqueue: dead-letter list: %w", err)
 		}
-		var task taskqueue.Task
-		decoded, decodeErr := d.registry.Unmarshal(
-			typeName, toUint64(id), toUint64(seq), taskqueue.Priority(toUint64(priority)), payload,
-		)
-		if decodeErr != nil {
-			// Keep listing (and Redrive) usable: expose the raw stored bytes.
-			task = newEnvelope(toUint64(id), toUint64(seq), taskqueue.Priority(toUint64(priority)),
-				typeName, payload, decodeErr)
-		} else {
-			task = decoded
-		}
+		// Keep listing (and Redrive) usable: expose the raw stored bytes.
+		task := decodeOrEnvelope(d.registry, id, seq, priority, typeName, payload)
 		listed = append(listed, taskqueue.DeadTask{
 			Task:     task,
 			Reason:   errors.New(reason),

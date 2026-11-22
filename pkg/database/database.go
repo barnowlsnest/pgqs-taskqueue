@@ -67,8 +67,10 @@ func migrateSchema(
 	}
 
 	err = run(ctx, &mgr.Config{
-		DBURL:        dbURL,
-		TargetSchema: targetSchema,
+		DBURL: dbURL,
+		// mgr puts this into search_path verbatim, where an unquoted name is
+		// case-folded; quoting matches the schema createSchema made.
+		TargetSchema: pgx.Identifier{targetSchema}.Sanitize(),
 		EmbeddedSRC:  src,
 	})
 	if errors.Is(err, migrate.ErrNoChange) {

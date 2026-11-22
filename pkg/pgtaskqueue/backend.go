@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
@@ -19,6 +20,10 @@ const (
 	pgUniqueViolation   = "23505"
 	orderPriorityClause = "priority DESC, seq ASC"
 	orderFIFOClause     = "seq ASC"
+
+	// reapBatchSize caps the expired leases loaded per sweep so a backlog
+	// after an outage is drained over several sweeps instead of all at once.
+	reapBatchSize = 500
 )
 
 // Backend is a PostgreSQL implementation of taskqueue.Backend. Claims use
@@ -95,14 +100,16 @@ func NewBackend(pool *postgres.DBPool, schema string, opts ...Option) (*Backend,
 		reapSQL: `SELECT id, seq, priority, type, payload, attempt, lease_token, lease_deadline
 			FROM ` + table + `
 			WHERE queue_name = $1 AND lease_token IS NOT NULL AND lease_deadline <= now()
-			ORDER BY lease_deadline, id`,
+			ORDER BY lease_deadline, id
+			LIMIT ` + strconv.Itoa(reapBatchSize),
 		lenSQL: `SELECT count(*) FROM ` + table + ` WHERE queue_name = $1 AND lease_token IS NULL`,
 	}, nil
 }
 
 // Enqueue stores task as ready to claim. The task must implement DurableTask.
 // Enqueueing an id that already exists in the queue returns an error wrapping
-// the PostgreSQL unique violation.
+// the PostgreSQL unique violation. Ids, seqs and priorities above
+// math.MaxInt64 are rejected because they are stored as bigint.
 func (b *Backend) Enqueue(ctx context.Context, task taskqueue.Task) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -144,9 +151,13 @@ func (b *Backend) Enqueue(ctx context.Context, task taskqueue.Task) error {
 }
 
 // Claim leases the next ready task in a single UPDATE ... RETURNING statement
-// (SKIP LOCKED), incrementing its attempt. When the task type has no
-// registered codec the error is returned and the row stays leased, so it
-// becomes reapable after the visibility window instead of being lost.
+// (SKIP LOCKED), incrementing its attempt.
+//
+// A row whose task cannot be decoded (unregistered type or codec failure) does
+// not fail the call: returning an error would stop taskqueue.Queue.Stream and
+// the row would be claimed first again after every visibility window. It is
+// returned as a lease whose task is the raw envelope, whose Do fails with
+// ErrUnknownType, so the queue's normal Nack path retries or dead-letters it.
 func (b *Backend) Claim(ctx context.Context, visibility time.Duration) (taskqueue.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -154,11 +165,12 @@ func (b *Backend) Claim(ctx context.Context, visibility time.Duration) (taskqueu
 
 	token := uuid.NewString()
 	var (
-		id, seq, priority int64
-		typeName          string
-		payload           []byte
-		attempt           int
-		deadline          time.Time
+		id, seq  uint64
+		priority taskqueue.Priority
+		typeName string
+		payload  []byte
+		attempt  int
+		deadline time.Time
 	)
 	err := b.pool.QueryRow(ctx, b.claimSQL, b.queue, token, visibility.Seconds()).
 		Scan(&id, &seq, &priority, &typeName, &payload, &attempt, &deadline)
@@ -169,10 +181,7 @@ func (b *Backend) Claim(ctx context.Context, visibility time.Duration) (taskqueu
 		return nil, fmt.Errorf("pgtaskqueue: claim: %w", err)
 	}
 
-	task, err := b.hydrate(typeName, id, seq, priority, payload)
-	if err != nil {
-		return nil, fmt.Errorf("pgtaskqueue: claim: task %d left leased: %w", id, err)
-	}
+	task := decodeOrEnvelope(b.registry, id, seq, priority, typeName, payload)
 	return &lease{token: token, task: task, attempt: attempt, deadline: deadline}, nil
 }
 
@@ -206,7 +215,9 @@ func (b *Backend) release(ctx context.Context, sql, token, op string) error {
 
 // ReapExpired returns leases whose deadline has passed according to the
 // database clock, without modifying them. The now argument is ignored on
-// purpose: comparing against the DB clock keeps all nodes consistent.
+// purpose: comparing against the DB clock keeps all nodes consistent. At most
+// reapBatchSize (500) leases, oldest deadline first, are returned per call;
+// the rest are picked up by later sweeps.
 //
 // A row whose task cannot be decoded (unregistered type or codec failure) does
 // not fail the call. It is returned as a lease whose task is a raw DurableTask
@@ -227,26 +238,19 @@ func (b *Backend) ReapExpired(ctx context.Context, _ time.Time) ([]taskqueue.Lea
 	var expired []taskqueue.Lease
 	for rows.Next() {
 		var (
-			id, seq, priority int64
-			typeName, token   string
-			payload           []byte
-			attempt           int
-			deadline          time.Time
+			id, seq         uint64
+			priority        taskqueue.Priority
+			typeName, token string
+			payload         []byte
+			attempt         int
+			deadline        time.Time
 		)
 		if err := rows.Scan(&id, &seq, &priority, &typeName, &payload, &attempt, &token, &deadline); err != nil {
 			return nil, fmt.Errorf("pgtaskqueue: reap: %w", err)
 		}
-		var task taskqueue.Task
-		hydrated, hydrateErr := b.hydrate(typeName, id, seq, priority, payload)
-		if hydrateErr != nil {
-			// Never abort the pass: upstream discards the whole sweep on error,
-			// which would strand every other expired lease. Hand back the raw
-			// stored form so the queue's retry / dead-letter policy still applies.
-			task = newEnvelope(toUint64(id), toUint64(seq), taskqueue.Priority(toUint64(priority)),
-				typeName, payload, hydrateErr)
-		} else {
-			task = hydrated
-		}
+		// Never abort the pass on an undecodable row: upstream discards the
+		// whole sweep on error, which would strand every other expired lease.
+		task := decodeOrEnvelope(b.registry, id, seq, priority, typeName, payload)
 		expired = append(expired, &lease{token: token, task: task, attempt: attempt, deadline: deadline})
 	}
 	if err := rows.Err(); err != nil {
@@ -266,16 +270,6 @@ func (b *Backend) Len(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("pgtaskqueue: len: %w", err)
 	}
 	return count, nil
-}
-
-func (b *Backend) hydrate(typeName string, id, seq, priority int64, payload []byte) (DurableTask, error) {
-	return b.registry.Unmarshal(typeName, toUint64(id), toUint64(seq), taskqueue.Priority(toUint64(priority)), payload)
-}
-
-// toUint64 reverses toInt64. Stored bigint columns only ever hold values that
-// passed toInt64 on Enqueue, so they are non-negative.
-func toUint64(v int64) uint64 {
-	return uint64(v) //nolint:gosec // G115: non-negative by construction
 }
 
 func toInt64(v uint64) (int64, error) {

@@ -7,7 +7,9 @@ import (
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
 )
 
-// Registry maps persisted task type names to their codecs.
+// Registry maps persisted task type names to their codecs. It is not safe for
+// concurrent use: register every codec before any Backend or DeadLetter using
+// it starts claiming, reaping or listing.
 type Registry struct {
 	codecs map[string]Codec
 }

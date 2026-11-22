@@ -105,7 +105,7 @@ type Registry struct { /* type name → Codec */ }
 ```
 
 - Register codecs before workers claim.
-- Unknown `type` on claim: fail the claim operation (do not silently drop the row); builder may leave the row leased so visibility expiry retries after codecs are fixed.
+- Unknown `type` on claim: the claim succeeds with a raw envelope (stored id, seq, priority, type, payload) whose `Do` fails with `ErrUnknownType`, so the normal Nack path retries or dead-letters it. Failing the claim would stop `Queue.Stream` and re-claim the row first after every visibility window.
 - Payload remains opaque `BYTEA`; no JSON schema enforced by this library.
 
 ### Schema (builder may refine names/indexes)
@@ -133,7 +133,7 @@ Ack: delete (or mark done and delete) by `lease_token`.
 Nack requeue: clear token/deadline, keep `attempt` and payload.  
 Nack drop: delete by token.  
 `Len`: count ready rows.  
-`ReapExpired`: select leased rows with `lease_deadline <= now` without clearing them; hydrate via registry.
+`ReapExpired`: select leased rows with `lease_deadline <= now` without clearing them, at most 500 per sweep (oldest deadline first); hydrate via registry, returning an undecodable row as a raw envelope so one bad row does not fail the sweep.
 
 Primary key / uniqueness: builder choice — recommend `(queue_name, id)` unique for enqueue idempotency discussion; if duplicate id enqueue is an error, document it.
 
@@ -145,7 +145,7 @@ Primary key / uniqueness: builder choice — recommend `(queue_name, id)` unique
 | `id` | task id |
 | `seq`, `priority`, `type`, `payload` | same envelope |
 | `reason` | text |
-| `attempts` | optional int if available from caller context; otherwise 0 |
+| `attempts` | copied from the task row's `attempt` at Add time; 0 when no task row exists |
 | `dead_at` | timestamptz |
 
 Implements `Add` / `List` / `Remove` / `Len`. `Add` overwrites by id (same as memory DLQ map semantics).

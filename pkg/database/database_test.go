@@ -82,6 +82,22 @@ func (s *DatabaseSuite) TestRollDownRemovesTablesFromTargetSchema() {
 	s.False(s.tableExists(schema, "taskqueue_dead_letters"))
 }
 
+// Mixed-case names must not be case-folded on the way to the migrations.
+func (s *DatabaseSuite) TestRollOutAndDownKeepMixedCaseSchema() {
+	const schema = "TqTenant_Mixed"
+
+	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	for _, table := range []string{"taskqueue_tasks", "taskqueue_dead_letters"} {
+		s.True(s.tableExists(schema, table))
+		s.False(s.tableExists("tqtenant_mixed", table))
+	}
+
+	s.Require().NoError(RollDown(s.ctx, s.connStr, schema))
+	s.False(s.tableExists(schema, "taskqueue_tasks"))
+	s.False(s.tableExists(schema, "taskqueue_dead_letters"))
+}
+
 func (s *DatabaseSuite) TestRollDownRejectsEmptySchema() {
 	s.Require().Error(RollDown(s.ctx, s.connStr, ""))
 }

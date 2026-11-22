@@ -34,6 +34,23 @@ func newEnvelope(
 	return &envelope{id: id, seq: seq, priority: priority, typeName: typeName, payload: payload, cause: cause}
 }
 
+// decodeOrEnvelope rebuilds a stored row through its registered codec. When
+// that fails it returns the raw envelope instead of an error, so callers never
+// abort on a row this process cannot decode.
+func decodeOrEnvelope(
+	registry *Registry,
+	id, seq uint64,
+	priority taskqueue.Priority,
+	typeName string,
+	payload []byte,
+) DurableTask {
+	task, err := registry.Unmarshal(typeName, id, seq, priority, payload)
+	if err != nil {
+		return newEnvelope(id, seq, priority, typeName, payload, err)
+	}
+	return task
+}
+
 // Do always fails: the task cannot be decoded by this process.
 func (e *envelope) Do(context.Context) error {
 	if errors.Is(e.cause, ErrUnknownType) {

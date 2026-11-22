@@ -3,6 +3,7 @@ package pgtaskqueue
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
@@ -201,6 +202,49 @@ func (s *BackendSuite) TestClaimEmpty() {
 	s.ErrorIs(err, taskqueue.ErrQueueEmpty)
 }
 
+func (s *BackendSuite) TestEnqueueRejectsValuesAboveBigint() {
+	backend := s.newBackend()
+	huge := uint64(math.MaxInt64) + 1
+
+	for name, task := range map[string]*BytesTask{
+		"id":  {id: huge, seq: 1, typeName: testType},
+		"seq": {id: 1, seq: huge, typeName: testType},
+	} {
+		s.Run(name, func() {
+			err := backend.Enqueue(s.ctx, task)
+			s.Require().Error(err)
+			s.Contains(err.Error(), "overflows bigint")
+		})
+	}
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Zero(n)
+}
+
+// One sweep returns at most reapBatchSize leases, oldest deadline first; the
+// rest stay for the next sweep.
+func (s *BackendSuite) TestReapExpiredIsBatched() {
+	backend := s.newBackend()
+	for i := uint64(1); i <= reapBatchSize+1; i++ {
+		s.Require().NoError(backend.Enqueue(s.ctx, echoTask(i, i, taskqueue.PriorityNormal, "")))
+	}
+	for range reapBatchSize + 1 {
+		_, err := backend.Claim(s.ctx, 50*time.Millisecond)
+		s.Require().NoError(err)
+	}
+
+	var expired []taskqueue.Lease
+	s.Require().Eventually(func() bool {
+		var err error
+		expired, err = backend.ReapExpired(s.ctx, time.Now())
+		return err == nil && len(expired) == reapBatchSize
+	}, 5*time.Second, 25*time.Millisecond)
+
+	for _, l := range expired {
+		s.NotEqual(uint64(reapBatchSize+1), l.Task().ID(), "the last-claimed lease must wait for the next sweep")
+	}
+}
+
 func (s *BackendSuite) TestDuplicateID() {
 	backend := s.newBackend()
 	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "a")))
@@ -218,20 +262,34 @@ func (s *BackendSuite) TestDuplicateID() {
 	s.Equal(1, n)
 }
 
-func (s *BackendSuite) TestUnknownTypeLeavesRowLeased() {
+// Claiming a row with no registered codec must not fail the call: it returns
+// a lease on the raw envelope, whose Do fails with ErrUnknownType.
+func (s *BackendSuite) TestClaimUnknownTypeReturnsEnvelope() {
 	onlyEcho := NewRegistry()
 	s.Require().NoError(onlyEcho.Register(bytesCodec{typeName: testType}))
 	backend, err := NewBackend(s.pool, testSchema, WithQueueName(s.queueName), WithRegistry(onlyEcho))
 	s.Require().NoError(err)
 
-	ghost := &BytesTask{id: 1, seq: 1, priority: taskqueue.PriorityNormal, typeName: "ghost"}
+	ghost := &BytesTask{
+		id: 1, seq: 4, priority: taskqueue.PriorityHigh, typeName: "ghost", payload: []byte("raw-bytes"),
+	}
 	s.Require().NoError(backend.Enqueue(s.ctx, ghost))
 
 	lease, err := backend.Claim(s.ctx, testVisibility)
 
-	s.Nil(lease)
-	s.ErrorIs(err, ErrUnknownType)
-	s.Equal(1, s.leasedRows(testSchema, s.queueName), "row must remain leased, not dropped or released")
+	s.Require().NoError(err)
+	s.Require().NotNil(lease)
+	s.NotEmpty(lease.Token())
+	s.Equal(1, lease.Attempt())
+	raw, ok := lease.Task().(DurableTask)
+	s.Require().True(ok, "envelope must be a DurableTask so the DLQ can store it")
+	s.Equal(uint64(1), raw.ID())
+	s.Equal(uint64(4), raw.Seq())
+	s.Equal(taskqueue.PriorityHigh, raw.Priority())
+	s.Equal("ghost", raw.Type())
+	s.Equal([]byte("raw-bytes"), raw.Payload())
+	s.ErrorIs(raw.Do(s.ctx), ErrUnknownType)
+	s.Equal(1, s.leasedRows(testSchema, s.queueName), "row must stay leased until acked or nacked")
 	n, err := backend.Len(s.ctx)
 	s.Require().NoError(err)
 	s.Zero(n)
@@ -251,8 +309,8 @@ func (s *BackendSuite) TestReapExpiredReturnsEnvelopeForUnknownType() {
 	s.Require().NoError(backend.Enqueue(s.ctx, ghost))
 	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(2, 2, taskqueue.PriorityNormal, "known")))
 
-	_, err = backend.Claim(s.ctx, 50*time.Millisecond)
-	s.Require().ErrorIs(err, ErrUnknownType) // ghost is claimed first (higher priority) and stays leased
+	_, err = backend.Claim(s.ctx, 50*time.Millisecond) // ghost first (higher priority); worker "crashes"
+	s.Require().NoError(err)
 	known, err := backend.Claim(s.ctx, 50*time.Millisecond)
 	s.Require().NoError(err)
 
@@ -350,6 +408,22 @@ func (s *BackendSuite) TestSchemaIsolation() {
 	lease, err := a.Claim(s.ctx, testVisibility)
 	s.Require().NoError(err)
 	s.Equal([]byte("tenant-a"), lease.Task().(DurableTask).Payload())
+}
+
+// A mixed-case schema must keep its case through both migrations and runtime
+// queries, or the two would target different schemas.
+func (s *BackendSuite) TestMixedCaseSchema() {
+	const mixedSchema = "TqBackend_Mixed"
+	s.Require().NoError(database.RollOut(s.ctx, s.connStr, mixedSchema))
+
+	backend, err := NewBackend(s.pool, mixedSchema, WithQueueName(s.queueName), WithRegistry(s.registry))
+	s.Require().NoError(err)
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "mixed")))
+
+	lease, err := backend.Claim(s.ctx, testVisibility)
+	s.Require().NoError(err)
+	s.Equal([]byte("mixed"), lease.Task().(DurableTask).Payload())
+	s.Require().NoError(backend.Ack(s.ctx, lease.Token()))
 }
 
 func (s *BackendSuite) TestQueuesAreScopedByName() {

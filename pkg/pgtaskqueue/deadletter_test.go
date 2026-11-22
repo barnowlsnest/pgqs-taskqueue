@@ -3,6 +3,7 @@ package pgtaskqueue
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -12,8 +13,9 @@ import (
 
 var _ taskqueue.DeadLetter = (*DeadLetter)(nil)
 
-// DeadLetterSuite reuses BackendSuite's container, pool, registry and helpers
-// by driving a BackendSuite instance bound to this suite's *testing.T.
+// DeadLetterSuite reuses BackendSuite's setup and helpers by driving a
+// BackendSuite instance bound to this suite's *testing.T. It starts its own
+// Postgres container.
 type DeadLetterSuite struct {
 	suite.Suite
 	base *BackendSuite
@@ -187,6 +189,62 @@ func (s *DeadLetterSuite) TestListUnknownTypeReturnsEnvelope() {
 	n, err := narrow.Len(ctx)
 	s.Require().NoError(err)
 	s.Equal(2, n, "listing must not delete rows")
+}
+
+func (s *DeadLetterSuite) TestListReturnsOldestFirst() {
+	ctx := s.base.ctx
+	dlq := s.newDeadLetter()
+
+	// Higher ids die first so dead_at, not the id tie-break, decides the order.
+	for _, id := range []uint64{3, 2, 1} {
+		s.Require().NoError(dlq.Add(ctx, echoTask(id, id, taskqueue.PriorityNormal, ""), errors.New("boom")))
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	listed, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	ids := make([]uint64, 0, len(listed))
+	for _, d := range listed {
+		ids = append(ids, d.Task.ID())
+	}
+	s.Equal([]uint64{3, 2, 1}, ids)
+
+	limited, err := dlq.List(ctx, 2)
+	s.Require().NoError(err)
+	s.Require().Len(limited, 2)
+	s.Equal(uint64(3), limited[0].Task.ID())
+	s.Equal(uint64(2), limited[1].Task.ID())
+}
+
+// Without a matching task row (Add called directly) there is no attempt count
+// to copy, so it is stored as 0.
+func (s *DeadLetterSuite) TestAddWithoutTaskRowStoresZeroAttempts() {
+	ctx := s.base.ctx
+	dlq := s.newDeadLetter()
+
+	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, ""), errors.New("boom")))
+
+	listed, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(listed, 1)
+	s.Zero(listed[0].Attempts)
+}
+
+func (s *DeadLetterSuite) TestAddRejectsValuesAboveBigint() {
+	dlq := s.newDeadLetter()
+	huge := uint64(math.MaxInt64) + 1
+
+	for name, task := range map[string]*BytesTask{
+		"id":  {id: huge, seq: 1, typeName: testType},
+		"seq": {id: 1, seq: huge, typeName: testType},
+	} {
+		s.Run(name, func() {
+			s.Error(dlq.Add(s.base.ctx, task, errors.New("boom")))
+		})
+	}
+	n, err := dlq.Len(s.base.ctx)
+	s.Require().NoError(err)
+	s.Zero(n)
 }
 
 func (s *DeadLetterSuite) TestQueueIsolation() {
