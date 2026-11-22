@@ -33,6 +33,10 @@ func (r *Registry) Register(codec Codec) error {
 		return fmt.Errorf("pgtaskqueue: codec type %q already registered", typeName)
 	}
 
+	// Registry is exported, so a zero value may reach here without NewRegistry.
+	if r.codecs == nil {
+		r.codecs = make(map[string]Codec)
+	}
 	r.codecs[typeName] = codec
 	return nil
 }

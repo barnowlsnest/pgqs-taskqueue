@@ -219,6 +219,9 @@ func (d *DeadLetter) MoveLease(ctx context.Context, lease taskqueue.Lease, reaso
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if lease == nil {
+		return errors.New("pgtaskqueue: lease is nil")
+	}
 
 	sql, args, err := d.moveSQL(lease.Token(), reason)
 	if err != nil {

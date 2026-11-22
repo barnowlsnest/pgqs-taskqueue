@@ -9,6 +9,7 @@ import (
 	"github.com/barnowlsnest/pgqs-harness/v2/postgres"
 	"github.com/doug-martin/goqu/v9"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/suite"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -96,6 +97,37 @@ func (s *DatabaseSuite) TestRollOutAndDownKeepMixedCaseSchema() {
 	s.Require().NoError(s.rollDown(schema))
 	s.False(s.tableExists(schema, "task_queues"))
 	s.False(s.tableExists(schema, "dead_letters"))
+}
+
+// Negative id, seq or priority would fail every unsigned scan of the row, so
+// both tables must reject them.
+func (s *DatabaseSuite) TestRejectsNegativeUnsignedColumns() {
+	const schema = "tq_tenant_unsigned"
+	s.Require().NoError(s.rollOut(schema))
+
+	extra := map[string]goqu.Record{
+		"task_queues":  {},
+		"dead_letters": {"reason": ""},
+	}
+	for table, cols := range extra {
+		for _, col := range []string{"id", "seq", "priority"} {
+			s.Run(table+"/"+col, func() {
+				row := goqu.Record{"queue_name": "q", "id": 1, "seq": 1, "priority": 1, "type": "t", "payload": []byte{}}
+				for k, v := range cols {
+					row[k] = v
+				}
+				row[col] = -1
+				sql, args, err := postgres.SQL().Insert(goqu.S(schema).Table(table)).Rows(row).Prepared(true).ToSQL()
+				s.Require().NoError(err)
+
+				_, err = s.pool.Exec(s.ctx, sql, args...)
+
+				var pgErr *pgconn.PgError
+				s.Require().ErrorAs(err, &pgErr)
+				s.Equal("23514", pgErr.Code, "check_violation")
+			})
+		}
+	}
 }
 
 // rollOut creates schema, since RollOut leaves that to the caller, and migrates

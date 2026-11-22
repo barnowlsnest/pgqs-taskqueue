@@ -46,6 +46,10 @@ func (s *DeadLetterSuite) TestMovesFrom() {
 	}
 }
 
+func (s *DeadLetterSuite) TestMoveLeaseNilLease() {
+	s.Error(s.newDeadLetter().MoveLease(s.base.ctx, nil, errors.New("boom")))
+}
+
 // The move copies the row itself, so even a type this process cannot decode
 // keeps its stored bytes, and the attempt count comes along.
 func (s *DeadLetterSuite) TestMoveLeaseMovesRowByToken() {

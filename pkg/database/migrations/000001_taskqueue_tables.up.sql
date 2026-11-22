@@ -9,7 +9,10 @@ CREATE TABLE task_queues (
     lease_token text NULL,
     lease_deadline timestamptz NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (queue_name, id)
+    PRIMARY KEY (queue_name, id),
+    -- Go reads these as unsigned integers; a negative value would fail every
+    -- scan of the row and abort whole reaper sweeps.
+    CONSTRAINT task_queues_unsigned_check CHECK (id >= 0 AND seq >= 0 AND priority >= 0)
 ) PARTITION BY LIST (queue_name);
 
 -- Catch-all for queues without their own partition (see database.AddQueuePartition).
@@ -41,7 +44,8 @@ CREATE TABLE dead_letters (
     reason text NOT NULL,
     attempts int NOT NULL DEFAULT 0,
     dead_at timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (queue_name, id)
+    PRIMARY KEY (queue_name, id),
+    CONSTRAINT dead_letters_unsigned_check CHECK (id >= 0 AND seq >= 0 AND priority >= 0)
 ) PARTITION BY LIST (queue_name);
 
 CREATE TABLE dead_letters_default PARTITION OF dead_letters DEFAULT;

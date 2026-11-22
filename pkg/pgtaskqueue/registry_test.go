@@ -87,6 +87,16 @@ func (s *RegistrySuite) TestDuplicateRegister() {
 	s.Error(err)
 }
 
+func (s *RegistrySuite) TestZeroValueRegister() {
+	var registry Registry
+
+	s.Require().NoError(registry.Register(bytesCodec{typeName: "echo"}))
+
+	task, err := registry.Unmarshal("echo", 1, 2, taskqueue.PriorityNormal, nil)
+	s.Require().NoError(err)
+	s.Equal("echo", task.Type())
+}
+
 func (s *RegistrySuite) TestEmptyTypeRegister() {
 	err := s.registry.Register(bytesCodec{})
 
