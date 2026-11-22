@@ -2,9 +2,11 @@ package database
 
 import (
 	"context"
+	"net/url"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/suite"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -58,8 +60,8 @@ func (s *DatabaseSuite) TearDownSuite() {
 }
 
 func (s *DatabaseSuite) TestRollOutCreatesTablesInTargetSchema() {
-	s.Require().NoError(RollOut(s.ctx, s.connStr, testSchema))
-	s.Require().NoError(RollOut(s.ctx, s.connStr, testSchema))
+	s.Require().NoError(s.rollOut(testSchema))
+	s.Require().NoError(s.rollOut(testSchema))
 
 	for _, table := range []string{"task_queues", "dead_letters"} {
 		s.True(s.tableExists(testSchema, table))
@@ -67,16 +69,12 @@ func (s *DatabaseSuite) TestRollOutCreatesTablesInTargetSchema() {
 	}
 }
 
-func (s *DatabaseSuite) TestRollOutRejectsEmptySchema() {
-	s.Require().Error(RollOut(s.ctx, s.connStr, ""))
-}
-
 func (s *DatabaseSuite) TestRollDownRemovesTablesFromTargetSchema() {
 	const schema = "tq_tenant_down"
 
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
-	s.Require().NoError(RollDown(s.ctx, s.connStr, schema))
-	s.Require().NoError(RollDown(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
+	s.Require().NoError(s.rollDown(schema))
+	s.Require().NoError(s.rollDown(schema))
 
 	s.False(s.tableExists(schema, "task_queues"))
 	s.False(s.tableExists(schema, "dead_letters"))
@@ -86,20 +84,41 @@ func (s *DatabaseSuite) TestRollDownRemovesTablesFromTargetSchema() {
 func (s *DatabaseSuite) TestRollOutAndDownKeepMixedCaseSchema() {
 	const schema = "TqTenant_Mixed"
 
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
-	s.Require().NoError(RollOut(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollOut(schema))
+	s.Require().NoError(s.rollOut(schema))
 	for _, table := range []string{"task_queues", "dead_letters"} {
 		s.True(s.tableExists(schema, table))
 		s.False(s.tableExists("tqtenant_mixed", table))
 	}
 
-	s.Require().NoError(RollDown(s.ctx, s.connStr, schema))
+	s.Require().NoError(s.rollDown(schema))
 	s.False(s.tableExists(schema, "task_queues"))
 	s.False(s.tableExists(schema, "dead_letters"))
 }
 
-func (s *DatabaseSuite) TestRollDownRejectsEmptySchema() {
-	s.Require().Error(RollDown(s.ctx, s.connStr, ""))
+// rollOut creates schema, since RollOut leaves that to the caller, and migrates
+// into it through the URL's search_path.
+func (s *DatabaseSuite) rollOut(schema string) error {
+	if _, err := s.pool.Exec(s.ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{schema}.Sanitize()); err != nil {
+		return err
+	}
+
+	return RollOut(s.ctx, s.schemaURL(schema))
+}
+
+func (s *DatabaseSuite) rollDown(schema string) error {
+	return RollDown(s.ctx, s.schemaURL(schema))
+}
+
+// schemaURL quotes schema in search_path so mixed-case names are not folded.
+func (s *DatabaseSuite) schemaURL(schema string) string {
+	u, err := url.Parse(s.connStr)
+	s.Require().NoError(err)
+	q := u.Query()
+	q.Set("search_path", pgx.Identifier{schema}.Sanitize())
+	u.RawQuery = q.Encode()
+
+	return u.String()
 }
 
 func (s *DatabaseSuite) tableExists(schema, table string) bool {
