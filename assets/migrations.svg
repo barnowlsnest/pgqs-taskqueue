@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img" aria-labelledby="title desc">
+<title id="title">Migrations and per-queue partitions</title>
+<desc id="desc">RollOut builds partitioned task_queues and dead_letters in the URL's search_path schema; AddQueuePartition gives one queue its own partitions; RollDown removes everything.</desc>
+<defs><marker id="m-mut" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-mut"/></marker><marker id="m-acc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-acc"/></marker><marker id="m-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-ok"/></marker><marker id="m-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-err"/></marker><marker id="m-dl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-dl"/></marker><marker id="m-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-warn"/></marker><marker id="m-pg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="f-pg"/></marker></defs>
+<style>
+:root{--bg:#ffffff;--fg:#1f2328;--mut:#59636e;--line:#d0d7de;--card:#f6f8fa;
+--acc:#0969da;--accbg:#ddf4ff;--ok:#1a7f37;--okbg:#dafbe1;--warn:#9a6700;--warnbg:#fff8c5;
+--err:#cf222e;--errbg:#ffebe9;--dl:#8250df;--dlbg:#fbefff;--pg:#336791;--pgbg:#eef4fa}
+@media (prefers-color-scheme: dark){:root{--bg:#0d1117;--fg:#e6edf3;--mut:#9198a1;--line:#3d444d;--card:#151b23;
+--acc:#4493f8;--accbg:#0c2d4d;--ok:#3fb950;--okbg:#0f2d1a;--warn:#d29922;--warnbg:#2e2410;
+--err:#f85149;--errbg:#3a1416;--dl:#ab7df8;--dlbg:#25183f;--pg:#79a6d2;--pgbg:#0f1d2c}}
+.bg{fill:var(--bg)}
+text{fill:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13px}
+.h1{font-size:18px;font-weight:600}.b{font-weight:600}.sm{font-size:11.5px}.xs{font-size:10.5px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.mono.sm{font-size:11px}.mono.xs{font-size:10px}
+.mut{fill:var(--mut)}
+.box{fill:var(--card);stroke:var(--line);stroke-width:1.2}
+.plain{fill:var(--bg);stroke:var(--line);stroke-width:1}
+.band{fill:var(--card)}
+.b-acc{fill:var(--accbg);stroke:var(--acc);stroke-width:1.4}
+.b-ok{fill:var(--okbg);stroke:var(--ok);stroke-width:1.4}
+.b-warn{fill:var(--warnbg);stroke:var(--warn);stroke-width:1.4}
+.b-err{fill:var(--errbg);stroke:var(--err);stroke-width:1.4}
+.b-dl{fill:var(--dlbg);stroke:var(--dl);stroke-width:1.4}
+.b-pg{fill:var(--pgbg);stroke:var(--pg);stroke-width:1.4}
+.f-acc{fill:var(--acc)}.f-ok{fill:var(--ok)}.f-warn{fill:var(--warn)}.f-err{fill:var(--err)}
+.f-dl{fill:var(--dl)}.f-pg{fill:var(--pg)}.f-mut{fill:var(--mut)}.f-line{fill:var(--line)}
+.ln{stroke:var(--mut);stroke-width:1.4;fill:none}
+.s-acc{stroke:var(--acc)}.s-ok{stroke:var(--ok)}.s-err{stroke:var(--err)}.s-dl{stroke:var(--dl)}
+.s-warn{stroke:var(--warn)}.s-pg{stroke:var(--pg)}
+.dash{stroke-dasharray:4 4}
+.hl{fill:none;stroke:var(--acc);stroke-width:2.4}
+.gx{transform-origin:0 0}
+@keyframes a1{0.00%{opacity:1}16.25%{opacity:1}18.12%{opacity:0}100.00%{opacity:0}}.a1{animation:a1 16s linear infinite}@keyframes a2{0.00%{opacity:0}16.25%{opacity:0}18.12%{opacity:1}35.00%{opacity:1}36.88%{opacity:0}100.00%{opacity:0}}.a2{animation:a2 16s linear infinite}@keyframes a3{0.00%{opacity:0}35.00%{opacity:0}36.88%{opacity:1}47.50%{opacity:1}49.38%{opacity:0}100.00%{opacity:0}}.a3{animation:a3 16s linear infinite}@keyframes a4{0.00%{opacity:0}47.50%{opacity:0}49.38%{opacity:1}68.75%{opacity:1}70.62%{opacity:0}100.00%{opacity:0}}.a4{animation:a4 16s linear infinite}@keyframes a5{0.00%{opacity:0}68.75%{opacity:0}70.62%{opacity:1}85.00%{opacity:1}86.88%{opacity:0}100.00%{opacity:0}}.a5{animation:a5 16s linear infinite}@keyframes a6{0.00%{opacity:0}85.00%{opacity:0}86.88%{opacity:1}100.00%{opacity:1}100.00%{opacity:0}100.00%{opacity:0}}.a6{animation:a6 16s linear infinite}@keyframes a7{0.00%{opacity:0}36.88%{opacity:0}38.75%{opacity:1}47.50%{opacity:1}49.38%{opacity:0}100.00%{opacity:0}}.a7{animation:a7 16s linear infinite}@keyframes a8{0.00%{opacity:0}2.50%{opacity:0}4.38%{opacity:1}18.12%{opacity:1}20.00%{opacity:0}100.00%{opacity:0}}.a8{animation:a8 16s linear infinite}@keyframes a9{0.00%{opacity:0}18.12%{opacity:0}20.00%{opacity:1}87.50%{opacity:1}89.38%{opacity:0}100.00%{opacity:0}}.a9{animation:a9 16s linear infinite}@keyframes a10{0.00%{opacity:0}48.75%{opacity:0}50.62%{opacity:1}58.75%{opacity:1}60.63%{opacity:0}100.00%{opacity:0}}.a10{animation:a10 16s linear infinite}@keyframes a11{0.00%{opacity:0}57.50%{opacity:0}59.38%{opacity:1}87.50%{opacity:1}89.38%{opacity:0}100.00%{opacity:0}}.a11{animation:a11 16s linear infinite}@keyframes a12{0.00%{opacity:0;transform:translate(447px,354px)}68.44%{opacity:0;transform:translate(447px,354px)}70.00%{opacity:1;transform:translate(447px,354px)}71.71%{opacity:1;transform:translate(447px,276px)}76.16%{opacity:1;transform:translate(650px,276px)}77.50%{opacity:1;transform:translate(650px,215px)}87.50%{opacity:1;transform:translate(650px,215px)}89.06%{opacity:0;transform:translate(650px,215px)}100.00%{opacity:0;transform:translate(650px,215px)}}.a12{animation:a12 16s linear infinite}@keyframes a13{0.00%{opacity:0;transform:translate(447px,354px)}70.94%{opacity:0;transform:translate(447px,354px)}72.50%{opacity:1;transform:translate(447px,354px)}74.04%{opacity:1;transform:translate(447px,276px)}78.05%{opacity:1;transform:translate(650px,276px)}80.00%{opacity:1;transform:translate(650px,177px)}87.50%{opacity:1;transform:translate(650px,177px)}89.06%{opacity:0;transform:translate(650px,177px)}100.00%{opacity:0;transform:translate(650px,177px)}}.a13{animation:a13 16s linear infinite}@keyframes a14{0.00%{opacity:0}88.75%{opacity:0}90.62%{opacity:1}97.50%{opacity:1}99.38%{opacity:0}100.00%{opacity:0}}.a14{animation:a14 16s linear infinite}@keyframes a15{0.00%{opacity:0}47.50%{opacity:0}49.38%{opacity:1}68.75%{opacity:1}70.62%{opacity:0}100.00%{opacity:0}}.a15{animation:a15 16s linear infinite}@keyframes a16{0.00%{opacity:1}16.25%{opacity:1}17.81%{opacity:0}100.00%{opacity:0}}.a16{animation:a16 16s linear infinite}@keyframes a17{0.00%{opacity:0}17.81%{opacity:0}19.38%{opacity:1}35.00%{opacity:1}36.56%{opacity:0}100.00%{opacity:0}}.a17{animation:a17 16s linear infinite}@keyframes a18{0.00%{opacity:0}36.56%{opacity:0}38.12%{opacity:1}47.50%{opacity:1}49.06%{opacity:0}100.00%{opacity:0}}.a18{animation:a18 16s linear infinite}@keyframes a19{0.00%{opacity:0}49.06%{opacity:0}50.62%{opacity:1}68.75%{opacity:1}70.31%{opacity:0}100.00%{opacity:0}}.a19{animation:a19 16s linear infinite}@keyframes a20{0.00%{opacity:0}70.31%{opacity:0}71.88%{opacity:1}85.00%{opacity:1}86.56%{opacity:0}100.00%{opacity:0}}.a20{animation:a20 16s linear infinite}@keyframes a21{0.00%{opacity:0}86.56%{opacity:0}88.12%{opacity:1}100.00%{opacity:1}100.00%{opacity:0}100.00%{opacity:0}}.a21{animation:a21 16s linear infinite}@keyframes a22{0.00%{opacity:1;transform:scaleX(0)}0.00%{opacity:1;transform:scaleX(0)}100.00%{opacity:1;transform:scaleX(1)}100.00%{opacity:1;transform:scaleX(1)}100.00%{opacity:0;transform:scaleX(1)}100.00%{opacity:0;transform:scaleX(1)}}.a22{animation:a22 16s linear infinite}</style>
+<rect class="bg" width="960" height="540"/>
+<text x="24" y="34" class="h1" text-anchor="start">Migrations and per-queue partitions</text>
+<text x="24" y="56" class="mut" text-anchor="start">database.RollOut · RollOut again · database.AddQueuePartition · database.RollDown</text>
+<rect x="24" y="80" width="410" height="52" rx="8" class="box" />
+<text x="36" y="99" class="mono sm" text-anchor="start">CREATE SCHEMA tenant_tasks</text>
+<text x="36" y="116" class="xs mut" text-anchor="start">your code: RollOut and RollDown never create the schema</text>
+<g class="a1"><rect x="24" y="80" width="410" height="52" rx="8" class="hl" /></g>
+<rect x="24" y="142" width="410" height="52" rx="8" class="box" />
+<text x="36" y="161" class="mono sm" text-anchor="start">database.RollOut(ctx, url)</text>
+<text x="36" y="178" class="xs mut" text-anchor="start">url has search_path=tenant_tasks (quote mixed-case names)</text>
+<g class="a2"><rect x="24" y="142" width="410" height="52" rx="8" class="hl" /></g>
+<rect x="24" y="204" width="410" height="52" rx="8" class="box" />
+<text x="36" y="223" class="mono sm" text-anchor="start">database.RollOut(ctx, url)   // next start</text>
+<text x="36" y="240" class="xs mut" text-anchor="start">already up to date → returns nil</text>
+<g class="a3"><rect x="24" y="204" width="410" height="52" rx="8" class="hl" /></g>
+<rect x="24" y="266" width="410" height="52" rx="8" class="box" />
+<text x="36" y="285" class="mono sm" text-anchor="start">AddQueuePartition(ctx, url, "tenant_tasks", "email")</text>
+<text x="36" y="302" class="xs mut" text-anchor="start">database pkg · calls tenant_tasks.add_queue_partition('email')</text>
+<g class="a4"><rect x="24" y="266" width="410" height="52" rx="8" class="hl" /></g>
+<rect x="24" y="328" width="410" height="52" rx="8" class="box" />
+<text x="36" y="347" class="mono sm" text-anchor="start">INSERT … queue_name = 'email' | 'sms'</text>
+<text x="36" y="364" class="xs mut" text-anchor="start">rows land in their queue's partition</text>
+<g class="a5"><rect x="24" y="328" width="410" height="52" rx="8" class="hl" /></g>
+<rect x="24" y="390" width="410" height="52" rx="8" class="box" />
+<text x="36" y="409" class="mono sm" text-anchor="start">database.RollDown(ctx, url)</text>
+<text x="36" y="426" class="xs mut" text-anchor="start">nothing to roll back → returns nil</text>
+<g class="a6"><rect x="24" y="390" width="410" height="52" rx="8" class="hl" /></g>
+<g class="a7"><rect x="362.0" y="219.0" width="56" height="22" rx="11.0" class="b-ok" /><text x="390" y="234" class="mono sm b" text-anchor="middle">nil ✓</text></g>
+<rect x="460" y="80" width="476" height="266" rx="8" class="b-pg" />
+<text x="476" y="102" class="mono b f-pg" text-anchor="start">schema tenant_tasks</text>
+<g class="a8"><text x="698" y="215" class="mut" text-anchor="middle">empty schema</text></g>
+<g class="a9"><rect x="476" y="116" width="216" height="150" rx="8" class="plain" /><text x="488" y="136" class="mono b" text-anchor="start">task_queues</text><text x="488" y="152" class="mono xs mut" text-anchor="start">PARTITION BY LIST (queue_name)</text><rect x="488" y="162" width="192" height="30" rx="4" class="box" /><text x="496" y="181" class="mono xs" text-anchor="start">task_queues_default</text><rect x="708" y="116" width="216" height="150" rx="8" class="plain" /><text x="720" y="136" class="mono b" text-anchor="start">dead_letters</text><text x="720" y="152" class="mono xs mut" text-anchor="start">PARTITION BY LIST (queue_name)</text><rect x="720" y="162" width="192" height="30" rx="4" class="box" /><text x="728" y="181" class="mono xs" text-anchor="start">dead_letters_default</text><text x="476" y="298" class="xs" text-anchor="start">partial indexes: ready (priority · fifo), lease_token, reap</text><text x="476" y="316" class="mono xs" text-anchor="start">function add_queue_partition(queue)</text><text x="476" y="334" class="mono xs mut" text-anchor="start">schema_migrations (golang-migrate version)</text></g>
+<g class="a10"><rect x="476" y="116" width="216" height="150" rx="8" class="hl" style="stroke:var(--warn)"/><rect x="488" y="162" width="192" height="30" rx="4" class="b-warn" /><text x="496" y="181" class="mono xs" text-anchor="start">task_queues_default</text><text x="672" y="181" class="xs f-warn" text-anchor="end">scan</text><rect x="708" y="116" width="216" height="150" rx="8" class="hl" style="stroke:var(--warn)"/><rect x="720" y="162" width="192" height="30" rx="4" class="b-warn" /><text x="728" y="181" class="mono xs" text-anchor="start">dead_letters_default</text><text x="904" y="181" class="xs f-warn" text-anchor="end">scan</text><text x="920" y="102" class="xs b f-warn" text-anchor="end">ACCESS EXCLUSIVE lock</text></g>
+<g class="a11"><rect x="488" y="200" width="192" height="30" rx="4" class="b-ok" /><text x="496" y="219" class="mono xs" text-anchor="start">task_queues_q_email</text><rect x="720" y="200" width="192" height="30" rx="4" class="b-ok" /><text x="728" y="219" class="mono xs" text-anchor="start">dead_letters_q_email</text></g>
+<g class="a12"><rect x="-25.0" y="-9.0" width="50" height="18" rx="9.0" class="b-acc" /><text x="0" y="4" class="mono xs b" text-anchor="middle">email</text></g>
+<g class="a13"><rect x="-25.0" y="-9.0" width="50" height="18" rx="9.0" class="b-acc" /><text x="0" y="4" class="mono xs b" text-anchor="middle">sms</text></g>
+<g class="a14"><text x="698" y="215" class="mut" text-anchor="middle">tables, partitions and function dropped</text></g>
+<rect x="460" y="360" width="476" height="96" rx="8" class="box" />
+<text x="476" y="382" class="b sm" text-anchor="start">AddQueuePartition returns an error when</text>
+<text x="476" y="402" class="sm" text-anchor="start">• the target schema or the queue name is empty</text>
+<text x="476" y="420" class="sm" text-anchor="start">• the partitions already exist, or the default already has rows for the queue</text>
+<text x="476" y="438" class="sm" text-anchor="start">• a partition name would be longer than 63 bytes</text>
+<g class="a15"><rect x="460" y="360" width="476" height="96" rx="8" class="hl" style="stroke:var(--warn)"/></g>
+<rect x="0" y="496" width="960" height="44" class="band"/>
+<line x1="0" y1="496" x2="960" y2="496" class="ln" style="stroke:var(--line)"/>
+<g class="a16"><circle cx="38" cy="518" r="11" class="f-acc"/><text x="38" y="522" class="b sm" style="fill:var(--bg)" text-anchor="middle">1</text><text x="58" y="522" class="" text-anchor="start">Create the schema yourself — RollOut and RollDown never create it</text></g>
+<g class="a17"><circle cx="38" cy="518" r="11" class="f-acc"/><text x="38" y="522" class="b sm" style="fill:var(--bg)" text-anchor="middle">2</text><text x="58" y="522" class="" text-anchor="start">RollOut migrates into the URL's search_path: partitioned tables, default partitions, indexes, function</text></g>
+<g class="a18"><circle cx="38" cy="518" r="11" class="f-acc"/><text x="38" y="522" class="b sm" style="fill:var(--bg)" text-anchor="middle">3</text><text x="58" y="522" class="" text-anchor="start">RollOut on an up-to-date database is a no-op, so it can run on every service start</text></g>
+<g class="a19"><circle cx="38" cy="518" r="11" class="f-acc"/><text x="38" y="522" class="b sm" style="fill:var(--bg)" text-anchor="middle">4</text><text x="58" y="522" class="" text-anchor="start">AddQueuePartition locks parent + default, scans the default, then adds both _q_email partitions</text></g>
+<g class="a20"><circle cx="38" cy="518" r="11" class="f-acc"/><text x="38" y="522" class="b sm" style="fill:var(--bg)" text-anchor="middle">5</text><text x="58" y="522" class="" text-anchor="start">Rows route by queue_name: 'email' to its own partition, every other queue to the default</text></g>
+<g class="a21"><circle cx="38" cy="518" r="11" class="f-acc"/><text x="38" y="522" class="b sm" style="fill:var(--bg)" text-anchor="middle">6</text><text x="58" y="522" class="" text-anchor="start">RollDown drops the tables, every partition and the function</text></g>
+<rect x="0" y="537" width="960" height="3" class="f-acc a22 gx"/>
+</svg>
