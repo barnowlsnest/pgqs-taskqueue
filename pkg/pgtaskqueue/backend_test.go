@@ -214,6 +214,23 @@ func (s *BackendSuite) TestReapExpiredIgnoresLiveLeases() {
 	s.Empty(expired)
 }
 
+// A non-positive visibility would lease a task that is already expired, so
+// Claim must reject it before any row is leased.
+func (s *BackendSuite) TestClaimRejectsNonPositiveVisibility() {
+	backend := s.newBackend()
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")))
+
+	for _, visibility := range []time.Duration{0, -time.Second} {
+		lease, err := backend.Claim(s.ctx, visibility)
+		s.Error(err, "visibility %s", visibility)
+		s.Nil(lease)
+	}
+
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Equal(1, n, "the task must stay ready")
+}
+
 func (s *BackendSuite) TestClaimEmpty() {
 	backend := s.newBackend()
 
@@ -269,6 +286,88 @@ func (s *BackendSuite) TestReapExpiredIsBatched() {
 		return err == nil && len(expired) == 1
 	}, 5*time.Second, 25*time.Millisecond, "the next sweep must return the lease left over")
 	s.Equal(uint64(reapBatchSize+1), expired[0].Task().ID())
+}
+
+// Leases whose settle keeps failing keep their deadline. They must not fill
+// every sweep and hide leases that expire later: sweeps page past them and,
+// after the last page, start again from the oldest.
+func (s *BackendSuite) TestReapExpiredPagesPastUnsettledLeases() {
+	backend := s.newBackend()
+	for i := uint64(1); i <= reapBatchSize+1; i++ {
+		s.Require().NoError(backend.Enqueue(s.ctx, echoTask(i, i, taskqueue.PriorityNormal, "")))
+	}
+	for range reapBatchSize {
+		_, err := backend.Claim(s.ctx, 50*time.Millisecond)
+		s.Require().NoError(err)
+	}
+	late, err := backend.Claim(s.ctx, 500*time.Millisecond)
+	s.Require().NoError(err)
+	lateID := late.Task().ID()
+	s.Require().Equal(uint64(reapBatchSize+1), lateID)
+
+	s.Require().Eventually(func() bool {
+		return s.countRows(backend.table, goqu.C(colQueueName).Eq(s.queueName),
+			goqu.C(colLeaseDeadline).Lte(goqu.L("now()"))) == reapBatchSize+1
+	}, 5*time.Second, 25*time.Millisecond, "every lease must expire")
+
+	// None of the expired leases is settled between sweeps.
+	first, err := backend.ReapExpired(s.ctx, time.Now())
+	s.Require().NoError(err)
+	s.Require().Len(first, reapBatchSize)
+	for _, l := range first {
+		s.Require().NotEqual(lateID, l.Task().ID(), "the latest deadline must not be in the first page")
+	}
+
+	second, err := backend.ReapExpired(s.ctx, time.Now())
+	s.Require().NoError(err)
+	s.Require().Len(second, 1, "the second sweep must page past the unsettled leases")
+	s.Equal(lateID, second[0].Task().ID())
+
+	third, err := backend.ReapExpired(s.ctx, time.Now())
+	s.Require().NoError(err)
+	s.Require().Len(third, reapBatchSize, "after the last page the sweep starts again from the oldest")
+	s.Equal(first[0].Task().ID(), third[0].Task().ID())
+}
+
+// zeroIDCodec ignores the stored id and rebuilds every task with ID 0.
+type zeroIDCodec struct{}
+
+func (zeroIDCodec) Type() string { return testType }
+
+func (zeroIDCodec) Unmarshal(_, seq uint64, priority taskqueue.Priority, payload []byte) (DurableTask, error) {
+	return &BytesTask{seq: seq, priority: priority, typeName: testType, payload: payload}, nil
+}
+
+// The sweep must page by the stored row, not by the id a codec puts on the
+// decoded task.
+func (s *BackendSuite) TestReapExpiredPagesByStoredIDNotDecodedID() {
+	zeroIDs := NewRegistry()
+	s.Require().NoError(zeroIDs.Register(zeroIDCodec{}))
+	backend, err := NewBackend(s.pool, testSchema, WithQueueName(s.queueName), WithRegistry(zeroIDs))
+	s.Require().NoError(err)
+	for i := uint64(1); i <= reapBatchSize+1; i++ {
+		s.Require().NoError(backend.Enqueue(s.ctx, echoTask(i, i, taskqueue.PriorityNormal, "")))
+	}
+	for range reapBatchSize {
+		_, err := backend.Claim(s.ctx, 50*time.Millisecond)
+		s.Require().NoError(err)
+	}
+	late, err := backend.Claim(s.ctx, 500*time.Millisecond)
+	s.Require().NoError(err)
+
+	s.Require().Eventually(func() bool {
+		return s.countRows(backend.table, goqu.C(colQueueName).Eq(s.queueName),
+			goqu.C(colLeaseDeadline).Lte(goqu.L("now()"))) == reapBatchSize+1
+	}, 5*time.Second, 25*time.Millisecond, "every lease must expire")
+
+	first, err := backend.ReapExpired(s.ctx, time.Now())
+	s.Require().NoError(err)
+	s.Require().Len(first, reapBatchSize)
+
+	second, err := backend.ReapExpired(s.ctx, time.Now())
+	s.Require().NoError(err)
+	s.Require().Len(second, 1, "the second sweep must hold only the lease after the first page")
+	s.Equal(late.Token(), second[0].Token())
 }
 
 // failingCodec decodes nothing: every Unmarshal fails with errCorruptPayload.
@@ -430,6 +529,7 @@ func (s *BackendSuite) TestEnqueueRejectsNilAndNonDurable() {
 	backend := s.newBackend()
 
 	s.ErrorIs(backend.Enqueue(s.ctx, nil), taskqueue.ErrTaskNil)
+	s.ErrorIs(backend.Enqueue(s.ctx, (*BytesTask)(nil)), taskqueue.ErrTaskNil)
 	s.ErrorIs(backend.Enqueue(s.ctx, plainTask{}), ErrNotDurable)
 
 	n, err := backend.Len(s.ctx)
@@ -513,7 +613,7 @@ func (s *BackendSuite) TestClaimSQLUsesScalarSubquery() {
 	for _, mode := range []taskqueue.Mode{taskqueue.ModePriority, taskqueue.ModeFIFO} {
 		backend := s.newBackend(WithMode(mode))
 
-		sql, _, err := backend.claimSQL("token", testVisibility)
+		sql, args, err := backend.claimSQL("token", testVisibility)
 
 		s.Require().NoError(err)
 		s.Contains(sql, `"id" = (SELECT "id" FROM`, "mode %d", mode)
@@ -522,8 +622,6 @@ func (s *BackendSuite) TestClaimSQLUsesScalarSubquery() {
 
 		// Postgres must plan the subquery as an InitPlan, which it evaluates
 		// exactly once per statement. EXPLAIN without ANALYZE runs nothing.
-		_, args, err := backend.claimSQL("token", testVisibility)
-		s.Require().NoError(err)
 		s.Contains(s.explain(sql, args), "InitPlan", "mode %d", mode)
 	}
 }

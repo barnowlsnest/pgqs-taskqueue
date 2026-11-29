@@ -430,3 +430,52 @@ func (s *QueueIntegrationSuite) TestSurviveNewBackendInstance() {
 	s.Require().NoError(claim.Ack(ctx))
 	s.requireLens(backend, dlq, 0, 0)
 }
+
+// dyingBackend dead-letters a task again right after it is enqueued, as a
+// worker that claims and exhausts a redriven task before Redrive removes the
+// entry it listed.
+type dyingBackend struct {
+	*Backend
+	dlq *DeadLetter
+}
+
+func (b dyingBackend) Enqueue(ctx context.Context, task taskqueue.Task) error {
+	if err := b.Backend.Enqueue(ctx, task); err != nil {
+		return err
+	}
+	lease, err := b.Claim(ctx, time.Minute)
+	if err != nil {
+		return err
+	}
+	return b.dlq.MoveLease(ctx, lease, errors.New("died again"))
+}
+
+// A redriven task that dies again before Redrive removes the listed entry
+// must keep its new entry.
+func (s *QueueIntegrationSuite) TestRedriveKeepsEntryFromNewerDeath() {
+	ctx := s.base.ctx
+	backend := s.base.newBackend()
+	dlq := s.newDeadLetter()
+	s.Require().NoError(backend.Enqueue(ctx, echoTask(9, 1, 0, "dies-twice")))
+	lease, err := backend.Claim(ctx, time.Minute)
+	s.Require().NoError(err)
+	s.Require().NoError(dlq.MoveLease(ctx, lease, errors.New("first death")))
+
+	queue, err := taskqueue.New(ctx,
+		taskqueue.WithBackend(dyingBackend{Backend: backend, dlq: dlq}),
+		taskqueue.WithDeadLetter(dlq),
+		taskqueue.WithMaxAttempts(integrationMaxAttempts),
+		taskqueue.WithVisibilityTimeout(time.Minute),
+	)
+	s.Require().NoError(err)
+	s.T().Cleanup(func() { s.NoError(queue.Close(context.Background())) })
+
+	s.Require().NoError(queue.Redrive(ctx, 9))
+
+	dead, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(dead, 1, "the newer death must stay dead-lettered")
+	s.requireDurable(dead[0].Task, 9, "dies-twice")
+	s.EqualError(dead[0].Reason, "died again")
+	s.Zero(s.taskRows())
+}

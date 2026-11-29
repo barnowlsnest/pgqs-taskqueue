@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
@@ -31,6 +32,8 @@ const (
 
 	// reapBatchSize caps the expired leases loaded per sweep so a backlog
 	// after an outage is drained over several sweeps instead of all at once.
+	// Sweeps page through the backlog (see ReapExpired), so leases that keep
+	// failing to settle cannot hide the ones behind them.
 	reapBatchSize = 500
 )
 
@@ -41,12 +44,27 @@ const (
 //
 // All lease deadlines are computed and compared with the database clock
 // (now()), so clock skew between worker nodes cannot strand leases.
+//
+// The zero value is not usable; create a Backend with NewBackend.
 type Backend struct {
 	pool     *postgres.DBPool
 	queue    string
 	registry *Registry
 	table    exp.IdentifierExpression
 	order    []exp.OrderedExpression
+
+	// reapMu serializes sweeps on this Backend, so two of them never read the
+	// same cursor and return the same page.
+	reapMu sync.Mutex
+	// reapAfter is where the previous sweep stopped; nil starts from the
+	// oldest expired lease.
+	reapAfter *reapPosition
+}
+
+// reapPosition is the last lease a full sweep page returned, in sweep order.
+type reapPosition struct {
+	deadline time.Time
+	id       uint64
 }
 
 var _ taskqueue.Backend = (*Backend)(nil)
@@ -104,7 +122,8 @@ func (b *Backend) inQueue() exp.BooleanExpression {
 	return goqu.C(colQueueName).Eq(b.queue)
 }
 
-// Enqueue stores task as ready to claim. The task must implement DurableTask.
+// Enqueue stores task as ready to claim. The task must implement DurableTask;
+// a nil task, including a nil pointer, returns taskqueue.ErrTaskNil.
 // Enqueueing an id that already exists in the queue returns an error wrapping
 // the PostgreSQL unique violation. Ids, seqs and priorities above
 // math.MaxInt64 are rejected by pgx because they are stored as bigint.
@@ -112,7 +131,7 @@ func (b *Backend) Enqueue(ctx context.Context, task taskqueue.Task) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if task == nil {
+	if isNil(task) {
 		return taskqueue.ErrTaskNil
 	}
 	durable, ok := task.(DurableTask)
@@ -148,7 +167,8 @@ func (b *Backend) Enqueue(ctx context.Context, task taskqueue.Task) error {
 }
 
 // Claim leases the next ready task in a single UPDATE ... RETURNING statement
-// (SKIP LOCKED), incrementing its attempt.
+// (SKIP LOCKED), incrementing its attempt. A visibility of zero or less is an
+// error: the lease would already be expired, and the reaper would take it.
 //
 // A row whose task cannot be decoded (unregistered type or codec failure) does
 // not fail the call: returning an error would stop taskqueue.Queue.Stream and
@@ -158,6 +178,9 @@ func (b *Backend) Enqueue(ctx context.Context, task taskqueue.Task) error {
 func (b *Backend) Claim(ctx context.Context, visibility time.Duration) (taskqueue.Lease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if visibility <= 0 {
+		return nil, fmt.Errorf("pgtaskqueue: claim: visibility must be positive, got %s", visibility)
 	}
 
 	token := uuid.NewString()
@@ -265,9 +288,15 @@ func (b *Backend) release(ctx context.Context, op string, q sqlBuilder) error {
 
 // ReapExpired returns leases whose deadline has passed according to the
 // database clock, without modifying them. The now argument is ignored on
-// purpose: comparing against the DB clock keeps all nodes consistent. At most
-// reapBatchSize (500) leases, oldest deadline first, are returned per call;
-// the rest are picked up by later sweeps.
+// purpose: comparing against the DB clock keeps all nodes consistent.
+//
+// At most reapBatchSize (500) leases are returned per call, in deadline order.
+// Each call continues after the last lease the previous full page returned, and
+// a page shorter than the limit sends the next call back to the oldest. Leases
+// whose settle keeps failing keep their deadline, so without paging 500 of them
+// would fill every sweep and the leases behind them would never be retried.
+// The position is kept per Backend in memory; a new Backend starts from the
+// oldest.
 //
 // A row whose task cannot be decoded (unregistered type or codec failure) does
 // not fail the call. It is returned as a lease whose task is a raw DurableTask
@@ -279,12 +308,10 @@ func (b *Backend) ReapExpired(ctx context.Context, _ time.Time) ([]taskqueue.Lea
 		return nil, err
 	}
 
-	sql, args, err := build("reap", postgres.SQL().From(b.table).
-		Select(colID, colSeq, colPriority, colType, colPayload, colAttempt, colLeaseToken, colLeaseDeadline).
-		Where(b.inQueue(), goqu.C(colLeaseToken).IsNotNull(), goqu.C(colLeaseDeadline).Lte(goqu.L("now()"))).
-		Order(goqu.C(colLeaseDeadline).Asc(), goqu.C(colID).Asc()).
-		Limit(reapBatchSize).
-		Prepared(true))
+	b.reapMu.Lock()
+	defer b.reapMu.Unlock()
+
+	sql, args, err := b.reapSQL()
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +322,10 @@ func (b *Backend) ReapExpired(ctx context.Context, _ time.Time) ([]taskqueue.Lea
 	}
 	defer rows.Close()
 
-	var expired []taskqueue.Lease
+	var (
+		expired []taskqueue.Lease
+		lastPos reapPosition
+	)
 	for rows.Next() {
 		var (
 			id, seq         uint64
@@ -312,11 +342,35 @@ func (b *Backend) ReapExpired(ctx context.Context, _ time.Time) ([]taskqueue.Lea
 		// whole sweep on error, which would strand every other expired lease.
 		task := decodeOrEnvelope(b.registry, id, seq, priority, typeName, payload)
 		expired = append(expired, &lease{token: token, task: task, attempt: attempt, deadline: deadline})
+		lastPos = reapPosition{deadline: deadline, id: id}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("pgtaskqueue: reap: %w", err)
 	}
+
+	b.reapAfter = nil
+	if len(expired) == reapBatchSize {
+		b.reapAfter = &lastPos
+	}
 	return expired, nil
+}
+
+// reapSQL builds the sweep query for the page after b.reapAfter. The row
+// comparison matches the ORDER BY, so pages neither overlap nor skip leases.
+func (b *Backend) reapSQL() (sql string, args []any, err error) {
+	where := []exp.Expression{
+		b.inQueue(), goqu.C(colLeaseToken).IsNotNull(), goqu.C(colLeaseDeadline).Lte(goqu.L("now()")),
+	}
+	if b.reapAfter != nil {
+		where = append(where, goqu.L("(?, ?) > (?, ?)",
+			goqu.C(colLeaseDeadline), goqu.C(colID), b.reapAfter.deadline, b.reapAfter.id))
+	}
+	return build("reap", postgres.SQL().From(b.table).
+		Select(colID, colSeq, colPriority, colType, colPayload, colAttempt, colLeaseToken, colLeaseDeadline).
+		Where(where...).
+		Order(goqu.C(colLeaseDeadline).Asc(), goqu.C(colID).Asc()).
+		Limit(reapBatchSize).
+		Prepared(true))
 }
 
 // Len reports the number of ready (unleased) tasks in the queue.

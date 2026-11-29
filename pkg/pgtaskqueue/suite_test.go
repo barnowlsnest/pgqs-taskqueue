@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,6 +40,16 @@ type BackendSuite struct {
 	queueName string
 }
 
+// testPostgresImage is the image the suite runs against. CI sets
+// PGQS_TEST_POSTGRES_IMAGE to cover every supported major version; locally it
+// defaults to the minimum supported one.
+func testPostgresImage() string {
+	if image := os.Getenv("PGQS_TEST_POSTGRES_IMAGE"); image != "" {
+		return image
+	}
+	return "postgres:16-alpine"
+}
+
 func TestBackendSuite(t *testing.T) {
 	suite.Run(t, new(BackendSuite))
 }
@@ -46,7 +57,7 @@ func TestBackendSuite(t *testing.T) {
 func (s *BackendSuite) SetupSuite() {
 	s.ctx = context.Background()
 
-	ctr, err := tcpostgres.Run(s.ctx, "postgres:16-alpine",
+	ctr, err := tcpostgres.Run(s.ctx, testPostgresImage(),
 		tcpostgres.WithDatabase("taskqueue_backend_test"),
 		tcpostgres.WithUsername("taskqueue"),
 		tcpostgres.WithPassword("taskqueue"),
@@ -129,6 +140,8 @@ func (s *BackendSuite) countRows(table exp.IdentifierExpression, where ...exp.Ex
 // migrates into it through the URL's search_path, quoted so mixed-case names
 // are not folded.
 func (s *BackendSuite) rollOut(schema string) error {
+	s.T().Helper()
+
 	if _, err := s.pool.Exec(s.ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{schema}.Sanitize()); err != nil {
 		return err
 	}

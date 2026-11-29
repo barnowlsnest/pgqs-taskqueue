@@ -53,14 +53,16 @@ func (s *DeadLetterSuite) newDeadLetter() *DeadLetter {
 	return dlq
 }
 
-// seedTaskRow inserts the backend row Add copies from, as taskqueue.Queue
-// leaves it in place until after Add. Without it Add writes nothing.
+// seedTaskRow inserts the leased backend row Add copies from, as
+// taskqueue.Queue leaves it in place until after Add. Without it, or without
+// its lease, Add writes nothing.
 func (s *DeadLetterSuite) seedTaskRow(queue string, id uint64, attempt int) {
 	s.T().Helper()
 
 	sql, args, err := postgres.SQL().Insert(goqu.S(testSchema).Table(tasksTable)).
 		Rows(goqu.Record{
 			colQueueName: queue, colID: id, colSeq: 0, colPriority: 0, colType: "", colPayload: []byte{}, colAttempt: attempt,
+			colLeaseToken: "seeded", colLeaseDeadline: goqu.L("now()"),
 		}).
 		OnConflict(goqu.DoUpdate(colQueueName+", "+colID, goqu.Record{colAttempt: goqu.T("excluded").Col(colAttempt)})).
 		Prepared(true).
@@ -172,6 +174,9 @@ func (s *DeadLetterSuite) TestAddRejectsNonDurable() {
 	s.ErrorIs(err, ErrNotDurable)
 
 	err = dlq.Add(s.base.ctx, nil, errors.New("boom"))
+	s.ErrorIs(err, taskqueue.ErrTaskNil)
+
+	err = dlq.Add(s.base.ctx, (*BytesTask)(nil), errors.New("boom"))
 	s.ErrorIs(err, taskqueue.ErrTaskNil)
 
 	n, err := dlq.Len(s.base.ctx)
@@ -439,9 +444,12 @@ func (s *DeadLetterSuite) runAckWaitingOnReaper(
 
 	// Eventually runs its condition in another goroutine, where Require must
 	// not be called; query errors just keep it waiting until it times out.
+	// Only the Ack's own DELETE counts: any other session waiting on a lock
+	// would let this pass before the Ack is blocked on the row.
 	s.Require().Eventually(func() bool {
 		n, err := queryCount(ctx, s.base.pool, goqu.S("pg_catalog").Table("pg_stat_activity"),
-			goqu.C("wait_event_type").Eq("Lock"), goqu.C("state").Eq("active"))
+			goqu.C("wait_event_type").Eq("Lock"), goqu.C("state").Eq("active"),
+			goqu.C("query").Like(`DELETE FROM "`+testSchema+`"."`+tasksTable+`" %`))
 		return err == nil && n > 0
 	}, 5*time.Second, 10*time.Millisecond, "Ack must be waiting on the row lock")
 	s.Require().Equal(1, s.countIn(reaper, backend.table,
@@ -509,4 +517,108 @@ func queryCount(ctx context.Context, q rowQuerier, table exp.IdentifierExpressio
 	var count int
 	err = q.QueryRow(ctx, sql, args...).Scan(&count)
 	return count, err
+}
+
+// PostgreSQL text rejects NUL bytes and invalid UTF-8; Add must still store
+// the entry with the reason cleaned.
+func (s *DeadLetterSuite) TestAddUnstorableReason() {
+	dlq := s.newDeadLetter()
+
+	s.seedTaskRow(s.base.queueName, 1, 1)
+	s.Require().NoError(dlq.Add(s.base.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "x"), errors.New("bo\x00om \xff")))
+
+	listed, err := dlq.List(s.base.ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(listed, 1)
+	s.EqualError(listed[0].Reason, "boom �")
+}
+
+// A task that is ready again (redriven, or requeued) holds no lease. A stale
+// settler calling Add for it must not dead-letter it while it waits in the
+// queue.
+func (s *DeadLetterSuite) TestAddSkipsUnleasedRow() {
+	ctx := s.base.ctx
+	backend := s.base.newBackend()
+	dlq := s.newDeadLetter()
+	s.Require().NoError(backend.Enqueue(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "x")))
+
+	err := dlq.Add(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "x"), errors.New("stale"))
+
+	s.ErrorIs(err, taskqueue.ErrLeaseNotFound)
+	dead, err := dlq.Len(ctx)
+	s.Require().NoError(err)
+	s.Zero(dead, "nothing may be dead-lettered")
+	ready, err := backend.Len(ctx)
+	s.Require().NoError(err)
+	s.Equal(1, ready, "the task must stay ready")
+}
+
+func (s *DeadLetterSuite) TestRemoveEntry() {
+	ctx := s.base.ctx
+	dlq := s.newDeadLetter()
+
+	s.seedTaskRow(s.base.queueName, 1, 1)
+	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, 0, "first"), errors.New("first death")))
+	older, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(older, 1)
+
+	s.Require().NoError(dlq.Add(ctx, echoTask(1, 1, 0, "second"), errors.New("second death")))
+	s.Require().NoError(dlq.RemoveEntry(ctx, older[0]), "a replaced entry is not an error")
+
+	newer, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(newer, 1, "removing the older listing must keep the newer death")
+	s.EqualError(newer[0].Reason, "second death")
+
+	s.Require().NoError(dlq.RemoveEntry(ctx, newer[0]))
+	n, err := dlq.Len(ctx)
+	s.Require().NoError(err)
+	s.Zero(n)
+
+	s.Require().NoError(dlq.RemoveEntry(ctx, newer[0]), "removing a missing entry is a no-op")
+}
+
+func (s *DeadLetterSuite) TestRemoveEntryRejectsNilTaskAndCanceledContext() {
+	dlq := s.newDeadLetter()
+	var nilTask *BytesTask
+
+	s.ErrorIs(dlq.RemoveEntry(s.base.ctx, taskqueue.DeadTask{}), taskqueue.ErrTaskNil)
+	s.ErrorIs(dlq.RemoveEntry(s.base.ctx, taskqueue.DeadTask{Task: nilTask}), taskqueue.ErrTaskNil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.ErrorIs(dlq.RemoveEntry(ctx, taskqueue.DeadTask{Task: echoTask(1, 1, 0, "x")}), context.Canceled)
+}
+
+// Two deaths of the same task inside one transaction see the same now(). The
+// newer must still get a later dead_at, or RemoveEntry with the older listing
+// would delete it.
+func (s *DeadLetterSuite) TestNewerDeathGetsLaterDeadAtOnSameClock() {
+	ctx := s.base.ctx
+	dlq := s.newDeadLetter()
+	s.seedTaskRow(s.base.queueName, 1, 1)
+
+	tx, err := s.base.pool.Begin(ctx)
+	s.Require().NoError(err)
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	deadAtAfterAdd := func(reason string) time.Time {
+		s.T().Helper()
+		sql, args, err := dlq.addSQL(echoTask(1, 1, 0, reason), errors.New(reason))
+		s.Require().NoError(err)
+		_, err = tx.Exec(ctx, sql, args...)
+		s.Require().NoError(err)
+
+		sql, args, err = postgres.SQL().From(dlq.table).Select(colDeadAt).
+			Where(dlq.inQueue(), goqu.C(colID).Eq(1)).Prepared(true).ToSQL()
+		s.Require().NoError(err)
+		var deadAt time.Time
+		s.Require().NoError(tx.QueryRow(ctx, sql, args...).Scan(&deadAt))
+		return deadAt
+	}
+
+	older := deadAtAfterAdd("first death")
+	newer := deadAtAfterAdd("second death")
+	s.True(newer.After(older), "a newer death must get a later dead_at: older %s, newer %s", older, newer)
 }

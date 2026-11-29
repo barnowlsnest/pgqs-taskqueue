@@ -47,7 +47,10 @@ func (s *DeadLetterSuite) TestMovesFrom() {
 }
 
 func (s *DeadLetterSuite) TestMoveLeaseNilLease() {
-	s.Error(s.newDeadLetter().MoveLease(s.base.ctx, nil, errors.New("boom")))
+	dlq := s.newDeadLetter()
+
+	s.Error(dlq.MoveLease(s.base.ctx, nil, errors.New("boom")))
+	s.Error(dlq.MoveLease(s.base.ctx, (*lease)(nil), errors.New("boom")))
 }
 
 // The move copies the row itself, so even a type this process cannot decode
@@ -137,4 +140,22 @@ func (s *DeadLetterSuite) TestMoveLeaseCanceledContext() {
 
 	s.ErrorIs(dlq.MoveLease(ctx, lease, nil), context.Canceled)
 	s.Equal(1, s.base.countRows(backend.table, goqu.C(colLeaseToken).Eq(lease.Token())))
+}
+
+// PostgreSQL text rejects NUL bytes and invalid UTF-8. Such a reason must not
+// fail the move, or the failure reason is lost and the task waits for the reaper.
+func (s *DeadLetterSuite) TestMoveLeaseUnstorableReason() {
+	ctx := s.base.ctx
+	backend := s.base.newBackend()
+	dlq := s.newDeadLetter()
+	s.Require().NoError(backend.Enqueue(ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")))
+	lease, err := backend.Claim(ctx, testVisibility)
+	s.Require().NoError(err)
+
+	s.Require().NoError(dlq.MoveLease(ctx, lease, errors.New("bo\x00om \xff")))
+
+	dead, err := dlq.List(ctx, 0)
+	s.Require().NoError(err)
+	s.Require().Len(dead, 1)
+	s.EqualError(dead[0].Reason, "boom �")
 }

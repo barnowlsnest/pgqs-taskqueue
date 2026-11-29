@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -25,6 +26,16 @@ type DatabaseSuite struct {
 	pool      *pgxpool.Pool
 }
 
+// testPostgresImage is the image the suite runs against. CI sets
+// PGQS_TEST_POSTGRES_IMAGE to cover every supported major version; locally it
+// defaults to the minimum supported one.
+func testPostgresImage() string {
+	if image := os.Getenv("PGQS_TEST_POSTGRES_IMAGE"); image != "" {
+		return image
+	}
+	return "postgres:16-alpine"
+}
+
 func TestDatabaseSuite(t *testing.T) {
 	suite.Run(t, new(DatabaseSuite))
 }
@@ -32,7 +43,7 @@ func TestDatabaseSuite(t *testing.T) {
 func (s *DatabaseSuite) SetupSuite() {
 	s.ctx = context.Background()
 
-	ctr, err := tcpostgres.Run(s.ctx, "postgres:16-alpine",
+	ctr, err := tcpostgres.Run(s.ctx, testPostgresImage(),
 		tcpostgres.WithDatabase("taskqueue_test"),
 		tcpostgres.WithUsername("taskqueue"),
 		tcpostgres.WithPassword("taskqueue"),
