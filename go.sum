@@ -8,8 +8,8 @@ github.com/DATA-DOG/go-sqlmock v1.5.2 h1:OcvFkGmslmlZibjAjaHm3L//6LiuBgolP7Oputl
 github.com/DATA-DOG/go-sqlmock v1.5.2/go.mod h1:88MAG/4G7SMwSE3CeA0ZKzrT5CiOU3OJ+JlNzwDqpNU=
 github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyUc+g=
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
-github.com/barnowlsnest/go-asynctasklib/v2 v2.6.0 h1:ETNTLIkwltoFeQSlicXbUqe5oUh/1Z96+OdZhCg1ETI=
-github.com/barnowlsnest/go-asynctasklib/v2 v2.6.0/go.mod h1:xCiS+0YIGxH7NDdcnigMf+UhD4VOYesQLg0a7Pv1wb4=
+github.com/barnowlsnest/go-asynctasklib/v2 v2.7.0 h1:TKlHBUmOPtVHSm5z/LrqDUBV0SKa2tex26FAwgokbXU=
+github.com/barnowlsnest/go-asynctasklib/v2 v2.7.0/go.mod h1:xCiS+0YIGxH7NDdcnigMf+UhD4VOYesQLg0a7Pv1wb4=
 github.com/barnowlsnest/go-configlib/v2 v2.2.0 h1:d1tjkSirhFTFJEInCMRDVgW92OXvZEnn08aCJcMW1e0=
 github.com/barnowlsnest/go-configlib/v2 v2.2.0/go.mod h1:qJY36hNHHZv6Z4u5x4e54Su09xTf9woWYPqfk/fCFVw=
 github.com/barnowlsnest/go-logslib/v2 v2.4.0 h1:QV6w/FEOsBM3ebtSsOfaM9Gd5yWwjh7g5+jXVhUiDI4=

@@ -1,0 +1,12 @@
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Also bumps the SHA-pinned actions, keeping the version comments in sync.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

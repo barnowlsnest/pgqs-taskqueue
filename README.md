@@ -3,7 +3,12 @@
 PostgreSQL-backed durable task storage for
 [`go-asynctasklib`](https://github.com/barnowlsnest/go-asynctasklib).
 
-Requires Go 1.27+ and PostgreSQL.
+Requires Go 1.27+ and PostgreSQL 16+ (tested on 16, 17, 18 and 19).
+
+> **Status: pre-1.0.** The Go API may still change in a minor release; every
+> breaking change is listed in [CHANGELOG.md](CHANGELOG.md). The database schema
+> is stable: released migrations are never edited, and schema changes ship as
+> new migrations that `RollOut` applies.
 
 ## How it works
 
@@ -16,6 +21,10 @@ take the target schema from the database URL's `search_path` (quote mixed-case
 names, e.g. `search_path="TenantA"`); without one they migrate into the server
 default. They do not create the schema, so create it first. `RollOut` on an
 up-to-date database, or `RollDown` with nothing to roll back, is not an error.
+
+> **`RollDown` deletes data.** It drops `task_queues`, `dead_letters` and every
+> per-queue partition, with all pending and dead-lettered tasks in them. It is
+> meant for tests and teardown, not for routine deploys.
 
 ```go
 // migrateURL is dbURL with search_path=tenant_tasks.
@@ -63,7 +72,10 @@ Tasks must implement `pgtaskqueue.DurableTask` (a `taskqueue.Task` plus
 claimed and dead-lettered tasks can be rebuilt from their stored bytes.
 Register every codec before workers start; the registry is not safe for
 concurrent use. Ids, seqs and priorities are stored as `bigint`, so values above
-`math.MaxInt64` are rejected on enqueue.
+`math.MaxInt64` are rejected on enqueue. A codec that returns a nil task is
+treated like one that fails: the row comes back as a raw envelope (see below).
+Build backends and dead-letter stores with `NewBackend` and `NewDeadLetter`;
+their zero values are not usable.
 
 ![Registry, options and constructors](assets/setup.svg)
 
@@ -135,14 +147,18 @@ return claim.Ack(ctx)
 Any number of backends, in any number of processes, may share a queue; claims
 use `FOR UPDATE SKIP LOCKED` and time-based leases, so no connection is held
 while a task runs. `queue.Redrive(ctx, id)` moves a dead-lettered task back
-onto the queue.
+onto the queue. `DeadLetter` implements `taskqueue.EntryRemover`, so Redrive
+removes only the entry it re-enqueued: if the task dies again before that
+removal, its new entry is kept.
 
 ![Concurrent claims and ordering](assets/claiming.svg)
 
 A claimed task whose type has no registered codec is not an error: its `Do`
 fails with `pgtaskqueue.ErrUnknownType`, so `Nack` retries or dead-letters it
 like any other failure, with the original type and payload kept. Expired leases
-are reaped in batches of up to 500 per sweep.
+are reaped in batches of up to 500 per sweep, and each sweep continues where the
+previous one stopped, so leases that keep failing to settle cannot hold back the
+ones that expired after them.
 
 ![Tasks with no registered codec](assets/unknown-type.svg)
 
@@ -164,9 +180,11 @@ value passed to `WithBackend`. Wrapping the backend (for example in an
 instrumentation decorator), or building the two on separate pools to the same
 database, turns pairing off without any error. The queue then falls back to
 `DeadLetter.Add` followed by `Backend.Nack`. `Add` writes only while the task
-row exists, so a late second reaper writes nothing and gets `ErrLeaseNotFound`,
-but it matches the row by id rather than by token: a stale reaper whose task was
-redriven in the meantime could still dead-letter it.
+row exists and holds a lease, so a late second reaper writes nothing and gets
+`ErrLeaseNotFound`, and so does a stale reaper whose task was redriven and is
+waiting to be claimed. `Add` matches the row by id rather than by token,
+though: a stale reaper whose task was redriven and already claimed again can
+still dead-letter it.
 
 `DeadLetter` only works with a `Backend` that stores tasks in the same
 `task_queues` table, meaning the same database, schema and queue name. With any
@@ -175,6 +193,10 @@ schema or queue name, `Add` finds no task row and returns `ErrLeaseNotFound`.
 Exhausted tasks are then never dead-lettered: they stay in the backend and the
 reaper retries them on every sweep. Use `taskqueue.NewMemoryDeadLetter` (or
 another store) with those backends.
+
+Failure reasons are stored as text. PostgreSQL text cannot hold NUL bytes or
+invalid UTF-8, so NUL bytes are dropped from the message and invalid byte
+sequences become U+FFFD; listed reasons are plain errors with that message.
 
 ![Inspecting and redriving dead letters](assets/redrive.svg)
 
@@ -228,7 +250,12 @@ task lint
 task update
 ```
 
-Tests require a running Docker daemon.
+Tests require a running Docker daemon. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for the workflow and conventions.
+
+## Security
+
+Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

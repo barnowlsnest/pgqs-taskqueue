@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/barnowlsnest/go-asynctasklib/v2/pkg/taskqueue"
@@ -24,11 +25,18 @@ const (
 // DeadLetter is a PostgreSQL implementation of taskqueue.DeadLetter storing
 // rows in schema.dead_letters, scoped by queue name. Reasons are
 // persisted as text, so listed reasons are plain errors carrying the original
-// message rather than the original error values.
+// message rather than the original error values. PostgreSQL text cannot hold
+// NUL bytes or invalid UTF-8, so NUL bytes are dropped from the message and
+// invalid byte sequences are replaced with U+FFFD before it is stored.
 //
 // It also implements taskqueue.LeaseMover: paired with a Backend on the same
 // pool, schema and queue (see MovesFrom), MoveLease deletes the task's row
 // from schema.task_queues and stores it here in one statement.
+//
+// It implements taskqueue.EntryRemover, so taskqueue.Queue.Redrive removes
+// only the entry it re-enqueued and keeps one written by a newer death.
+//
+// The zero value is not usable; create a DeadLetter with NewDeadLetter.
 type DeadLetter struct {
 	pool     *postgres.DBPool
 	queue    string
@@ -38,8 +46,9 @@ type DeadLetter struct {
 }
 
 var (
-	_ taskqueue.DeadLetter = (*DeadLetter)(nil)
-	_ taskqueue.LeaseMover = (*DeadLetter)(nil)
+	_ taskqueue.DeadLetter   = (*DeadLetter)(nil)
+	_ taskqueue.LeaseMover   = (*DeadLetter)(nil)
+	_ taskqueue.EntryRemover = (*DeadLetter)(nil)
 )
 
 // NewDeadLetter creates a DeadLetter storing tasks in
@@ -79,28 +88,35 @@ func (d *DeadLetter) inQueue() exp.BooleanExpression {
 }
 
 // Add stores task with the failure reason, overwriting any existing entry for
-// the same id in the queue. The task must implement DurableTask. A nil reason
+// the same id in the queue. The task must implement DurableTask; a nil task,
+// including a nil pointer, returns taskqueue.ErrTaskNil. A nil reason
 // is stored as the empty string. Attempts is copied from the task's row in the
 // backend table, which Add locks and rewrites unchanged in the same
 // statement so that a concurrent late Ack fails (see addSQL). When no such row
-// exists Add writes nothing and returns taskqueue.ErrLeaseNotFound, like
-// MoveLease. The row may have been acked or dead-lettered by another settler,
-// or the task may live in a different store; Add cannot tell which. Returning
-// an error stops taskqueue.Queue from dropping the task from its backend, so a
-// task kept in a store this DeadLetter cannot see is retried rather than lost.
+// exists, or the row holds no lease, Add writes nothing and returns
+// taskqueue.ErrLeaseNotFound, like MoveLease: the row was acked or
+// dead-lettered by another settler.
+//
+// Add only works with a Backend on the same schema and queue name. With any
+// other backend (a MemoryBackend, another schema or queue) Add never finds
+// the row, taskqueue.Queue never releases it, and the reaper retries the
+// dead-letter on every sweep without end.
 //
 // taskqueue.Queue calls Add only when this DeadLetter is not paired with its
 // Backend (see MovesFrom); paired queues dead-letter through MoveLease. Add
 // matches the row by queue and id, not by lease token, because it is not given
-// the lease, so a reaper holding a stale lease can dead-letter a task that was
-// redriven in the meantime.
+// the lease. Requiring a lease keeps a reaper holding a stale lease from
+// dead-lettering a task that was redriven or requeued and now waits to be
+// claimed; it can still dead-letter one that was redriven and claimed again.
+// Pair the DeadLetter with its Backend (see MovesFrom) to avoid this:
+// MoveLease matches the lease token.
 //
 // Ids, seqs and priorities above math.MaxInt64 are rejected by pgx (bigint storage).
 func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if task == nil {
+	if isNil(task) {
 		return taskqueue.ErrTaskNil
 	}
 	durable, ok := task.(DurableTask)
@@ -126,10 +142,10 @@ func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error)
 // addSQL builds Add's single statement: lock the task row, then copy it into
 // the dead-letter table.
 //
-// Inserting only while the task row exists makes the row the arbiter between
-// concurrent settlers: taskqueue.Queue adds to the DLQ before dropping the
-// row, so a late second reaper finds no row, writes nothing and gets
-// ErrLeaseNotFound.
+// Inserting only while the task row exists and is leased makes the row the
+// arbiter between concurrent settlers: taskqueue.Queue adds to the DLQ before
+// dropping the row, so a late second reaper finds no row, writes nothing and
+// gets ErrLeaseNotFound.
 //
 // The CTE rewrites the row unchanged (an UPDATE, not SELECT ... FOR UPDATE)
 // so that it creates a new row version. A worker's Ack that is already waiting
@@ -145,15 +161,12 @@ func (d *DeadLetter) addSQL(durable DurableTask, reason error) (sql string, args
 	if payload == nil {
 		payload = []byte{} // payload is NOT NULL; nil would encode as NULL
 	}
-	text := ""
-	if reason != nil {
-		text = reason.Error()
-	}
+	text := reasonText(reason)
 
 	const lockedCTE = "locked"
 	touch := postgres.SQL().Update(d.tasks).
 		Set(goqu.Record{colLeaseDeadline: goqu.C(colLeaseDeadline)}).
-		Where(d.inQueue(), goqu.C(colID).Eq(durable.ID())).
+		Where(d.inQueue(), goqu.C(colID).Eq(durable.ID()), goqu.C(colLeaseToken).IsNotNull()).
 		Returning(colAttempt)
 	fromLocked := postgres.SQL().From(lockedCTE).
 		Select(
@@ -174,14 +187,27 @@ func (d *DeadLetter) addSQL(durable DurableTask, reason error) (sql string, args
 		Prepared(true))
 }
 
+// reasonText renders reason for the reason column. Storing a NUL byte or
+// invalid UTF-8 in text fails the whole statement, which would leave the task
+// undead-lettered and lose the reason.
+func reasonText(reason error) string {
+	if reason == nil {
+		return ""
+	}
+	return strings.ReplaceAll(strings.ToValidUTF8(reason.Error(), "\uFFFD"), "\x00", "")
+}
+
 // deadLetterCols lists the columns both dead-letter statements insert, in the
 // order their SELECTs produce them.
 var deadLetterCols = []any{colQueueName, colID, colSeq, colPriority, colType, colPayload, colReason, colAttempts}
 
 // overwriteDeadLetter replaces an existing entry for the same queue and id,
-// so a task that dies again after a redrive keeps only its latest death.
+// so a task that dies again after a redrive keeps only its latest death. The
+// new dead_at is kept strictly later than the replaced one, even when now() has
+// not moved, so RemoveEntry with an older listing never matches the newer death.
 func overwriteDeadLetter() exp.ConflictExpression {
 	excluded := goqu.T("excluded")
+	current := goqu.T(deadLettersTable).Col(colDeadAt)
 	return goqu.DoUpdate(colQueueName+", "+colID, goqu.Record{
 		colSeq:      excluded.Col(colSeq),
 		colPriority: excluded.Col(colPriority),
@@ -189,7 +215,7 @@ func overwriteDeadLetter() exp.ConflictExpression {
 		colPayload:  excluded.Col(colPayload),
 		colReason:   excluded.Col(colReason),
 		colAttempts: excluded.Col(colAttempts),
-		colDeadAt:   goqu.L("now()"),
+		colDeadAt:   goqu.L("greatest(now(), ? + interval '1 microsecond')", current),
 	})
 }
 
@@ -219,7 +245,7 @@ func (d *DeadLetter) MoveLease(ctx context.Context, lease taskqueue.Lease, reaso
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if lease == nil {
+	if isNil(lease) {
 		return errors.New("pgtaskqueue: lease is nil")
 	}
 
@@ -243,10 +269,7 @@ func (d *DeadLetter) MoveLease(ctx context.Context, lease taskqueue.Lease, reaso
 // deleting the same row waits on its row lock and then finds it gone, so
 // exactly one of them succeeds.
 func (d *DeadLetter) moveSQL(token string, reason error) (sql string, args []any, err error) {
-	text := ""
-	if reason != nil {
-		text = reason.Error()
-	}
+	text := reasonText(reason)
 
 	const movedCTE = "moved"
 	moved := goqu.T(movedCTE)
@@ -345,6 +368,30 @@ func (d *DeadLetter) Remove(ctx context.Context, id uint64) error {
 
 	if _, err := d.pool.Exec(ctx, sql, args...); err != nil {
 		return fmt.Errorf("pgtaskqueue: dead-letter remove: %w", err)
+	}
+	return nil
+}
+
+// RemoveEntry deletes entry while it is still the stored entry for its task id
+// in the queue, compared by DeadAt as List returned it. A newer death of the
+// same task replaces the row and its dead_at, so it is kept. A missing or newer
+// entry is not an error; a nil entry task returns taskqueue.ErrTaskNil.
+func (d *DeadLetter) RemoveEntry(ctx context.Context, entry taskqueue.DeadTask) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if isNil(entry.Task) {
+		return taskqueue.ErrTaskNil
+	}
+	sql, args, err := build("dead-letter remove entry", postgres.SQL().Delete(d.table).
+		Where(d.inQueue(), goqu.C(colID).Eq(entry.Task.ID()), goqu.C(colDeadAt).Eq(entry.DeadAt)).
+		Prepared(true))
+	if err != nil {
+		return err
+	}
+
+	if _, err := d.pool.Exec(ctx, sql, args...); err != nil {
+		return fmt.Errorf("pgtaskqueue: dead-letter remove entry: %w", err)
 	}
 	return nil
 }
