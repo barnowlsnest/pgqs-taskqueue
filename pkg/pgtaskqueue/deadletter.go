@@ -94,10 +94,13 @@ func (d *DeadLetter) inQueue() exp.BooleanExpression {
 // backend table, which Add locks and rewrites unchanged in the same
 // statement so that a concurrent late Ack fails (see addSQL). When no such row
 // exists, or the row holds no lease, Add writes nothing and returns
-// taskqueue.ErrLeaseNotFound, like MoveLease. The row may have been acked or dead-lettered by another settler,
-// or the task may live in a different store; Add cannot tell which. Returning
-// an error stops taskqueue.Queue from dropping the task from its backend, so a
-// task kept in a store this DeadLetter cannot see is retried rather than lost.
+// taskqueue.ErrLeaseNotFound, like MoveLease: the row was acked or
+// dead-lettered by another settler.
+//
+// Add only works with a Backend on the same schema and queue name. With any
+// other backend (a MemoryBackend, another schema or queue) Add never finds
+// the row, taskqueue.Queue never releases it, and the reaper retries the
+// dead-letter on every sweep without end.
 //
 // taskqueue.Queue calls Add only when this DeadLetter is not paired with its
 // Backend (see MovesFrom); paired queues dead-letter through MoveLease. Add
@@ -105,6 +108,8 @@ func (d *DeadLetter) inQueue() exp.BooleanExpression {
 // the lease. Requiring a lease keeps a reaper holding a stale lease from
 // dead-lettering a task that was redriven or requeued and now waits to be
 // claimed; it can still dead-letter one that was redriven and claimed again.
+// Pair the DeadLetter with its Backend (see MovesFrom) to avoid this:
+// MoveLease matches the lease token.
 //
 // Ids, seqs and priorities above math.MaxInt64 are rejected by pgx (bigint storage).
 func (d *DeadLetter) Add(ctx context.Context, task taskqueue.Task, reason error) error {

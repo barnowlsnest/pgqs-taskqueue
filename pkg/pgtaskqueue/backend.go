@@ -35,6 +35,10 @@ const (
 	// Sweeps page through the backlog (see ReapExpired), so leases that keep
 	// failing to settle cannot hide the ones behind them.
 	reapBatchSize = 500
+
+	// releaseTimeout bounds a Nack, which ignores its caller's cancellation
+	// so that a canceled stream still releases its buffered claim.
+	releaseTimeout = 5 * time.Second
 )
 
 // Backend is a PostgreSQL implementation of taskqueue.Backend. Claims use
@@ -253,7 +257,14 @@ func (b *Backend) Ack(ctx context.Context, token string) error {
 
 // Nack releases the lease. With requeue the task becomes claimable again and
 // keeps its attempt count; otherwise it is deleted.
+//
+// Nack ignores cancellation of ctx and runs for at most releaseTimeout
+// instead. taskqueue.Queue.Stream releases a claim it could not hand out
+// with the context that was just canceled; honoring it would leave the task
+// leased until its visibility window ran out.
 func (b *Backend) Nack(ctx context.Context, token string, requeue bool) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseTimeout)
+	defer cancel()
 	if !requeue {
 		return b.release(ctx, "nack", postgres.SQL().Delete(b.table).Where(b.leased(token)).Prepared(true))
 	}

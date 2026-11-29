@@ -547,6 +547,21 @@ func (s *BackendSuite) TestCanceledContext() {
 	s.ErrorIs(err, context.Canceled)
 }
 
+func (s *BackendSuite) TestNackIgnoresCanceledContext() {
+	backend := s.newBackend()
+	s.Require().NoError(backend.Enqueue(s.ctx, echoTask(1, 1, taskqueue.PriorityNormal, "")))
+	lease, err := backend.Claim(s.ctx, testVisibility)
+	s.Require().NoError(err)
+
+	ctx, cancel := context.WithCancel(s.ctx)
+	cancel()
+	s.Require().NoError(backend.Nack(ctx, lease.Token(), true), "a canceled stream still releases its claim")
+
+	n, err := backend.Len(s.ctx)
+	s.Require().NoError(err)
+	s.Equal(1, n, "the task is claimable again right away")
+}
+
 func (s *BackendSuite) TestSchemaIsolation() {
 	const otherSchema = "tq_backend_other"
 	s.Require().NoError(s.rollOut(otherSchema))
